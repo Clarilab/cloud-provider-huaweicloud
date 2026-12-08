@@ -315,7 +315,7 @@ func (d *DedicatedLoadBalancer) createListener(loadbalancerID string, service *v
 	createOpt := &elbmodel.CreateListenerOption{
 		Name:           &name,
 		LoadbalancerId: loadbalancerID,
-		ProtocolPort:   port.Port,
+		ProtocolPort:   &port.Port,
 		InsertHeaders:  &elbmodel.ListenerInsertHeaders{XForwardedHost: &xForwardFor},
 	}
 
@@ -622,7 +622,7 @@ func (d *DedicatedLoadBalancer) addMember(service *v1.Service, loadbalancer *elb
 	name := utils.CutString(fmt.Sprintf("member_%s_%s", pool.Name, node.Name), defaultMaxNameLength)
 	opt := &elbmodel.CreateMemberOption{
 		Name:         &name,
-		ProtocolPort: port,
+		ProtocolPort: &port,
 		Address:      address,
 	}
 	backendSubnetId := getStringFromSvsAnnotation(service, ElbBackendSubnetID, "")

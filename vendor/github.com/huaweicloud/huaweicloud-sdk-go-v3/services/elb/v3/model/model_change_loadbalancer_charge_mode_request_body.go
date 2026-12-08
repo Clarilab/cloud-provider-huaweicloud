@@ -9,13 +9,13 @@ import (
 	"strings"
 )
 
-// This is a auto create Body Object
+// ChangeLoadbalancerChargeModeRequestBody This is a auto create Body Object
 type ChangeLoadbalancerChargeModeRequestBody struct {
 
-	// 需要修改计费类型的负载均衡器ID列表。
+	// **参数解释**：需要修改计费类型的负载均衡器ID列表。  **约束限制**：不涉及  **取值范围**：不涉及  **默认取值**：不涉及
 	LoadbalancerIds []string `json:"loadbalancer_ids"`
 
-	// 计费模式。  取值： - prepaid：包周期计费。
+	// **参数解释**：计费模式。  **约束限制**：不涉及  **取值范围**：仅支持设置为'prepaid'-包周期计费。  **默认取值**：不涉及
 	ChargeMode ChangeLoadbalancerChargeModeRequestBodyChargeMode `json:"charge_mode"`
 
 	PrepaidOptions *PrepaidChangeChargeModeOption `json:"prepaid_options,omitempty"`
@@ -56,13 +56,18 @@ func (c ChangeLoadbalancerChargeModeRequestBodyChargeMode) MarshalJSON() ([]byte
 
 func (c *ChangeLoadbalancerChargeModeRequestBodyChargeMode) UnmarshalJSON(b []byte) error {
 	myConverter := converter.StringConverterFactory("string")
-	if myConverter != nil {
-		val, err := myConverter.CovertStringToInterface(strings.Trim(string(b[:]), "\""))
-		if err == nil {
-			c.value = val.(string)
-			return nil
-		}
+	if myConverter == nil {
+		return errors.New("unsupported StringConverter type: string")
+	}
+
+	interf, err := myConverter.CovertStringToInterface(strings.Trim(string(b[:]), "\""))
+	if err != nil {
 		return err
+	}
+
+	if val, ok := interf.(string); ok {
+		c.value = val
+		return nil
 	} else {
 		return errors.New("convert enum data to string error")
 	}

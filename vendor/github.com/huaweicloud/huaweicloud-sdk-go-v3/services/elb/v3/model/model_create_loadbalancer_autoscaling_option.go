@@ -6,13 +6,12 @@ import (
 	"strings"
 )
 
-// 弹性扩缩容配置信息。负载均衡器配置并开启弹性扩缩容后，可根据负载情况自动调整负载均衡器的规格。  使用说明： - 仅当租户白名单放开后该字段才有效 - 开启弹性扩缩容后，l4_flavor_id和l7_flavor_id表示该LB实例弹性规格的上限。  [不支持该字段，请勿使用。](tag:hws_eu,g42,hk_g42)
 type CreateLoadbalancerAutoscalingOption struct {
 
-	// 负载均衡器弹性扩缩容开关
+	// **参数解释**：负载均衡器实例弹性扩缩容开关。  **约束限制**：网关型LB不支持该字段。  **取值范围**： - true：开启。 - false：关闭。   **默认取值**：不涉及
 	Enable bool `json:"enable"`
 
-	// 弹性扩缩容的最小七层规格ID，类型为L7_Elastic，有七层监听器时，该字段不能为空。
+	// **参数解释**：实例弹性扩缩容的最小七层规格ID。  **约束限制**：不涉及  **取值范围**：不涉及  **默认取值**：不涉及
 	MinL7FlavorId *string `json:"min_l7_flavor_id,omitempty"`
 }
 
