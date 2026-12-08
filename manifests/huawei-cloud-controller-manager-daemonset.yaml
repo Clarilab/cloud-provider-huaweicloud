@@ -27,7 +27,7 @@ spec:
       serviceAccountName: cloud-controller-manager
       containers:
         - name: huawei-cloud-controller-manager
-          image: ghcr.io/dibi-codes/huawei-cloud-controller-manager:v0.32.1
+          image: ghcr.io/clarilab/huawei-cloud-controller-manager:v0.32.1
           args:
             - /bin/huawei-cloud-controller-manager
             - --v=5
