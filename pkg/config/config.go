@@ -129,7 +129,7 @@ func newHTTPConfig(insecure string) *sdkconfig.HttpConfig {
 
 func ReadConfig(cfg io.Reader) (*CloudConfig, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("Must provide a config file")
+		return nil, fmt.Errorf("must provide a config file")
 	}
 	cc := &CloudConfig{}
 	// Read configuration

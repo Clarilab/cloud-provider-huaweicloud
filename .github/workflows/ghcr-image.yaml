@@ -1,0 +1,135 @@
+name: image to ghcr.io
+
+# Builds the multi-arch image from cluster/images/cloud-controller-manager/Dockerfile.
+# The Dockerfile cross-compiles on $BUILDPLATFORM, so no QEMU is needed.
+# Images are published only for release tags (v*), never for branch pushes,
+# so every published image tag is an immutable, versioned release.
+# Pull requests into main only build (no push) to catch build breakage early.
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+
+env:
+  IMAGE: ghcr.io/clarilab/huawei-cloud-controller-manager
+
+jobs:
+  image:
+    name: build image
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=pr
+            type=ref,event=tag
+            type=sha
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: cluster/images/cloud-controller-manager/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+
+  release:
+    name: create GitHub release
+    needs: image
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Render release manifests
+        # The manifests in the repo stay unchanged; the release assets carry the
+        # exact image that was just pushed (tag + digest). Deploy from the assets:
+        # https://github.com/<repo>/releases/download/<tag>/<file>
+        env:
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          test -n "$DIGEST" || { echo "image digest missing"; exit 1; }
+          export IMAGE_REF="${IMAGE}:${TAG}@${DIGEST}"
+          mkdir -p dist
+          cp manifests/rbac-huawei-cloud-controller-manager.yaml dist/
+          for f in huawei-cloud-controller-manager-daemonset.yaml huawei-cloud-controller-manager-deployment.yaml; do
+            yq '(.spec.template.spec.containers[] | select(.name == "huawei-cloud-controller-manager") | .image) = strenv(IMAGE_REF)' \
+              "manifests/$f" > "dist/$f"
+            got=$(yq '.spec.template.spec.containers[] | select(.name == "huawei-cloud-controller-manager") | .image' "dist/$f")
+            test "$got" = "$IMAGE_REF" || { echo "image not set in $f: $got"; exit 1; }
+          done
+          ls -l dist/
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do."
+            exit 0
+          fi
+          # Tags with a pre-release suffix (e.g. v0.37.1-rc.1) are test builds:
+          # GitHub pre-release, never "Latest", and ignored as notes baseline.
+          PRERELEASE=false
+          case "$TAG" in *-*) PRERELEASE=true ;; esac
+          # previous final release tag reachable from this tag (stays within the release line)
+          PREV=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' "${TAG}^" 2>/dev/null || true)
+          {
+            echo "## Container image"
+            echo
+            echo '```'
+            echo "${IMAGE}:${TAG}"
+            echo "${IMAGE}@${DIGEST}"
+            echo '```'
+            echo
+            echo "## Manifests"
+            echo
+            echo "Image pinned to the digest above. Apply the RBAC and either the DaemonSet or the Deployment:"
+            echo
+            echo '```'
+            for f in dist/*.yaml; do
+              echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$f")"
+            done
+            echo '```'
+            echo
+          } > notes.md
+          ARGS=(--verify-tag --title "$TAG" --notes "$(cat notes.md)" --generate-notes)
+          if [ "$PRERELEASE" = true ]; then
+            ARGS+=(--prerelease --latest=false)
+          else
+            ARGS+=(--latest=true)
+          fi
+          if [ -n "$PREV" ]; then ARGS+=(--notes-start-tag "$PREV"); fi
+          gh release create "$TAG" "${ARGS[@]}" dist/*.yaml

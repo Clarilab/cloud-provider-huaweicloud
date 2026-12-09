@@ -766,7 +766,7 @@ func (l *SharedLoadBalancer) createListener(loadbalancerID string, service *v1.S
 	xForwardFor := getBoolFromSvsAnnotation(service, ElbXForwardedHost, false)
 	createOpt := &elbmodelv3.CreateListenerOption{
 		LoadbalancerId: loadbalancerID,
-		ProtocolPort:   port.Port,
+		ProtocolPort:   &port.Port,
 		InsertHeaders:  &elbmodelv3.ListenerInsertHeaders{XForwardedHost: &xForwardFor},
 	}
 

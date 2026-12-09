@@ -1,0 +1,5 @@
+# Mark generated content so GitHub collapses it in pull request diffs and
+# excludes it from language statistics. Integrity of these files is checked
+# in CI by hack/verify-vendor.sh (go mod tidy && go mod vendor must be a no-op).
+vendor/** linguist-generated=true
+go.sum linguist-generated=true
