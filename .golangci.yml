@@ -97,4 +97,10 @@ issues:
     - path: _test\.go
       linters:
         - revive
+    # release-1.32 only: deprecations introduced by the k8s 1.32.1 / huaweicloud SDK
+    # dependency bump. Kept as-is to stay functionally identical to the deployed
+    # v0.32.1; addressed on main with the k8s 1.37 upgrade.
+    - linters:
+        - staticcheck
+      text: '(?s)SA1019: .*(Build is deprecated: This function may panic|PreInvoke is deprecated|"k8s.io/utils/pointer" is deprecated)'
 

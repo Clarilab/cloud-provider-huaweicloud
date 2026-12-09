@@ -21,25 +21,20 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                - key: node-role.kubernetes.io/master
-                  operator: Exists
-              - matchExpressions:
-                - key: node-role.kubernetes.io/control-plane
-                  operator: Exists
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
       securityContext:
         runAsUser: 1001
       tolerations:
         - key: node.cloudprovider.kubernetes.io/uninitialized
           value: "true"
           effect: NoSchedule
-        - key: node-role.kubernetes.io/master
-          effect: NoSchedule
         - key: node-role.kubernetes.io/control-plane
           effect: NoSchedule
       serviceAccountName: cloud-controller-manager
       containers:
         - name: huawei-cloud-controller-manager
-          image: swr.cn-north-4.myhuaweicloud.com/k8s-cloudprovider/huawei-cloud-controller-manager:v0.26.9
+          image: ghcr.io/clarilab/huawei-cloud-controller-manager:v0.32.2
           args:
             - /bin/huawei-cloud-controller-manager
             - --v=5
@@ -61,8 +56,6 @@ spec:
             - mountPath: /etc/config
               name: cloud-config-volume
               readOnly: true
-            - mountPath: /usr/libexec/kubernetes/kubelet-plugins/volume/exec
-              name: flexvolume-dir
           resources:
             requests:
               cpu: 200m
@@ -72,10 +65,6 @@ spec:
               memory: 2Gi
       hostNetwork: true
       volumes:
-        - hostPath:
-            path: /usr/libexec/kubernetes/kubelet-plugins/volume/exec
-            type: DirectoryOrCreate
-          name: flexvolume-dir
         - hostPath:
             path: /etc/kubernetes
             type: DirectoryOrCreate

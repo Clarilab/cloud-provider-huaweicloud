@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM alpine:3.7
-
-RUN apk add --no-cache ca-certificates
+# Matches the base of the image deployed as v0.32.1 (distroless static, Debian 12,
+# nonroot UID 65532; ca-certificates included). Pinned by digest for reproducibility.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 ADD huawei-cloud-controller-manager /bin/
 
