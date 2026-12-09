@@ -2,17 +2,16 @@ name: image to ghcr.io
 
 # Builds the multi-arch image from cluster/images/cloud-controller-manager/Dockerfile.
 # The Dockerfile cross-compiles on $BUILDPLATFORM, so no QEMU is needed.
-# Pull requests only build; pushes to main, v* tags and manual runs push.
+# Images are published only for release tags (v*), never for branch pushes,
+# so every published image tag is an immutable, versioned release.
+# Pull requests into main only build (no push) to catch build breakage early.
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
   pull_request:
     branches:
       - main
-  workflow_dispatch:
 
 env:
   IMAGE: ghcr.io/clarilab/huawei-cloud-controller-manager
@@ -33,7 +32,6 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
             type=ref,event=tag
             type=sha
