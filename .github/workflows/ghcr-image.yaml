@@ -3,16 +3,15 @@ name: image to ghcr.io (release-1.32)
 # Rebuilds the v0.32.x image the same way the deployed v0.32.1 image was built:
 # a static linux/amd64 binary built with Go 1.23.5 via the Makefile, copied
 # into a distroless base (cluster/images/cloud-controller-manager/Dockerfile).
+# Images are published only for release tags (v0.32.*), never for branch pushes;
+# pull requests into release-1.32 only build (no push).
 on:
   push:
-    branches:
-      - release-1.32
     tags:
       - 'v0.32.*'
   pull_request:
     branches:
       - release-1.32
-  workflow_dispatch:
 
 env:
   IMAGE: ghcr.io/clarilab/huawei-cloud-controller-manager
@@ -47,7 +46,6 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
             type=ref,event=tag
             type=sha
