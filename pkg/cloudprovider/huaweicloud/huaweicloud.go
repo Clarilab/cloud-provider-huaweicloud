@@ -141,7 +141,20 @@ type Basic struct {
 	kubeClient    *corev1.CoreV1Client
 	eventRecorder record.EventRecorder
 
-	mutexLock *mutexkv.MutexKV
+	// mutexLock serializes the load balancer operations of a Service, see serviceLockKey.
+	mutexLock keyMutex
+}
+
+// keyMutex is the interface of mutexkv.MutexKV, so that tests can observe the locking.
+// The locks are not reentrant.
+type keyMutex interface {
+	Lock(key string)
+	Unlock(key string)
+}
+
+// serviceLockKey returns the mutexLock key of service.
+func serviceLockKey(service *v1.Service) string {
+	return fmt.Sprintf("%s/%s", service.Namespace, service.Name)
 }
 
 func (b Basic) listPodsBySelector(ctx context.Context, namespace string, selectors map[string]string) (*v1.PodList, error) {
@@ -426,10 +439,17 @@ func (h *CloudProvider) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	if !h.isSupportedSvc(service) {
 		return nil, cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
+	return h.ensureLoadBalancerLocked(ctx, clusterName, service, nodes)
+}
+
+// ensureLoadBalancerLocked is EnsureLoadBalancer for callers that already hold the
+// per-service lock of service.
+func (h *CloudProvider) ensureLoadBalancerLocked(ctx context.Context, clusterName string, service *v1.Service,
+	nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	lbVersion, err := getLoadBalancerVersion(service)
 	if err != nil {
 		return nil, err
@@ -443,11 +463,41 @@ func (h *CloudProvider) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	return provider.EnsureLoadBalancer(ctx, clusterName, service, nodes)
 }
 
+// recreateLoadBalancer recreates the missing load balancer of service for the listeners.
+// Under the per-service lock it re-reads the Service (see serviceForRecreate) and ensures
+// the load balancer of the fresh object, so that an EnsureLoadBalancerDeleted holding the
+// lock cannot delete the Service and its load balancer between the check and the
+// recreation. It returns the fresh Service and the load balancer status, or a nil Service
+// if the load balancer must not be recreated.
+func (h *CloudProvider) recreateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service,
+	nodes []*v1.Node) (*v1.Service, *v1.LoadBalancerStatus, error) {
+	key := serviceLockKey(service)
+	h.mutexLock.Lock(key)
+	defer h.mutexLock.Unlock(key)
+
+	fresh, ok := serviceForRecreate(ctx, h.kubeClient, service)
+	if !ok {
+		return nil, nil, nil
+	}
+	if !h.isSupportedSvc(fresh) {
+		klog.Infof("Service %s/%s is no longer handled by this controller, not recreating its load balancer",
+			service.Namespace, service.Name)
+		return nil, nil, nil
+	}
+
+	// The lock is not reentrant, so the locking EnsureLoadBalancer must not be used here.
+	lbStatus, err := h.ensureLoadBalancerLocked(ctx, clusterName, fresh, nodes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fresh, lbStatus, nil
+}
+
 func (h *CloudProvider) UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error {
 	if !h.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
@@ -468,7 +518,7 @@ func (h *CloudProvider) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	if !h.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
@@ -1012,7 +1062,7 @@ func (h *CloudProvider) listenerDeploy() error {
 type loadBalancerReconciler interface {
 	isSupportedSvc(service *v1.Service) bool
 	GetLoadBalancer(ctx context.Context, clusterName string, service *v1.Service) (*v1.LoadBalancerStatus, bool, error)
-	EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error)
+	recreateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.Service, *v1.LoadBalancerStatus, error)
 	UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error
 	EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error
 	sendEvent(reason, msg string, service *v1.Service)
@@ -1089,13 +1139,12 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	// An error occurred while updating.
 	if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
-		fresh, ok := serviceForRecreate(ctx, kubeClient, service)
-		if !ok {
-			return
-		}
-		lbStatus, err := lb.EnsureLoadBalancer(ctx, clusterName, fresh, nodes)
+		fresh, lbStatus, err := lb.recreateLoadBalancer(ctx, clusterName, service, nodes)
 		if err != nil {
 			klog.Errorf("failed to ensure loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
+			return
+		}
+		if fresh == nil {
 			return
 		}
 		lb.updateService(fresh, lbStatus)
