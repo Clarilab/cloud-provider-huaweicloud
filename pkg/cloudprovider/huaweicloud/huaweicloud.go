@@ -783,8 +783,9 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			continue
 		}
 
-		endpointSliceList, err := discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
-
+		// Connectivity check only; the informers' reflectors manage their own
+		// ResourceVersions, see endpointSliceListWatch.
+		_, err = discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
 		if err != nil {
 			klog.Errorf("failed to query a list of EndpointSlices, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -792,20 +793,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		}
 
 		endpointSliceInformer := cache.NewSharedIndexInformer(
-			&cache.ListWatch{
-				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return discoveryClient.EndpointSlices(metav1.NamespaceAll).List(ctx, options)
-				},
-				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return discoveryClient.EndpointSlices(metav1.NamespaceAll).Watch(ctx, options)
-				},
-			},
+			endpointSliceListWatch(discoveryClient),
 			&discoveryv1.EndpointSlice{},
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
@@ -820,20 +808,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		go endpointSliceInformer.Run(e.stopChannel)
 
 		serviceInformer := cache.NewSharedIndexInformer(
-			&cache.ListWatch{
-				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return e.kubeClient.Services(metav1.NamespaceAll).List(ctx, options)
-				},
-				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return e.kubeClient.Services(metav1.NamespaceAll).Watch(ctx, options)
-				},
-			},
+			serviceListWatch(e.kubeClient),
 			&v1.Service{},
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
@@ -887,6 +862,35 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		break
 	}
 	klog.Infof("EndpointListener started")
+}
+
+// endpointSliceListWatch returns the ListWatch of the EndpointSlice informer. The
+// options, including the ResourceVersion, are passed through unchanged: the reflector
+// lists from "0" (watch cache) or the last synced version, and from "" (a consistent
+// read) after that version became unavailable, e.g. after etcd compaction. Overriding
+// "" or "0" with a fixed version makes these relists fail with 410 Gone forever.
+func endpointSliceListWatch(client discoveryclient.EndpointSlicesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.EndpointSlices(metav1.NamespaceAll).List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.EndpointSlices(metav1.NamespaceAll).Watch(ctx, options)
+		},
+	}
+}
+
+// serviceListWatch returns the ListWatch of the Services informer. Like
+// endpointSliceListWatch it passes the options through unchanged.
+func serviceListWatch(client corev1.ServicesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.Services(metav1.NamespaceAll).List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.Services(metav1.NamespaceAll).Watch(ctx, options)
+		},
+	}
 }
 
 // forgetInvalidService evicts the Service in obj from the not-found cache, so that slice

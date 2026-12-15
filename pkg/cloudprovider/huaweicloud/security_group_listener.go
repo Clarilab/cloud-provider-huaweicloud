@@ -47,27 +47,16 @@ func (s *SecurityGroupListener) startSecurityGroupListener() {
 
 // nolint: revive
 func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndexInformer, error) {
-	nodeList, err := s.kubeClient.Nodes().List(context.TODO(), metav1.ListOptions{})
+	// Connectivity check only; the informer's reflector manages its own
+	// ResourceVersions, see nodeListWatch.
+	_, err := s.kubeClient.Nodes().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
 		klog.Errorf("failed to query a list of node, try again later, error: %s", err)
 		time.Sleep(5 * time.Second)
 		return nil, err
 	}
 	nodeInformer := cache.NewSharedIndexInformer(
-		&cache.ListWatch{
-			ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-					options.ResourceVersion = nodeList.ResourceVersion
-				}
-				return s.kubeClient.Nodes().List(ctx, options)
-			},
-			WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-					options.ResourceVersion = nodeList.ResourceVersion
-				}
-				return s.kubeClient.Nodes().Watch(ctx, options)
-			},
-		},
+		nodeListWatch(s.kubeClient),
 		&v1.Node{},
 		0,
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
@@ -118,6 +107,19 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 		return nil, err
 	}
 	return nodeInformer, nil
+}
+
+// nodeListWatch returns the ListWatch of the Node informer. Like endpointSliceListWatch
+// it passes the options, including the ResourceVersion, through unchanged.
+func nodeListWatch(client corev1.NodesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.Nodes().List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.Nodes().Watch(ctx, options)
+		},
+	}
 }
 
 func (s *SecurityGroupListener) stopSecurityGroupListener() {

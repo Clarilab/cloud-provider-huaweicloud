@@ -1,10 +1,13 @@
 package huaweicloud
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	discoveryclient "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
@@ -784,6 +788,64 @@ func TestSliceEventHandlers(t *testing.T) {
 			}
 			if handled != tt.wantHandled {
 				t.Errorf("handle() calls = %d, want %d", handled, tt.wantHandled)
+			}
+		})
+	}
+}
+
+func TestListWatchPassesResourceVersionThrough(t *testing.T) {
+	type request struct{ path, resourceVersion, watch string }
+	var mu sync.Mutex
+	var requests []request
+	cfg := &rest.Config{
+		Host: "https://kube-apiserver.example.invalid",
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			requests = append(requests, request{r.URL.Path, r.URL.Query().Get("resourceVersion"), r.URL.Query().Get("watch")})
+			mu.Unlock()
+			// Only the requests matter, so every request fails.
+			return nil, errors.New("example: no API server")
+		}),
+	}
+	kubeClient, err := corev1.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveryClient, err := discoveryclient.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listWatches := []struct {
+		name, path string
+		lw         *cache.ListWatch
+	}{
+		{name: "endpoint slices", path: "/apis/discovery.k8s.io/v1/endpointslices", lw: endpointSliceListWatch(discoveryClient)},
+		{name: "services", path: "/api/v1/services", lw: serviceListWatch(kubeClient)},
+		{name: "nodes", path: "/api/v1/nodes", lw: nodeListWatch(kubeClient)},
+	}
+	for _, tt := range listWatches {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			// "" and "0" are what the reflector uses for relists after compaction and for
+			// the initial list; they must not be replaced with a fixed version.
+			for _, rv := range []string{"", "0", "12345"} {
+				mu.Lock()
+				requests = nil
+				mu.Unlock()
+
+				_, _ = tt.lw.ListWithContextFunc(ctx, metav1.ListOptions{ResourceVersion: rv})
+				if w, err := tt.lw.WatchFuncWithContext(ctx, metav1.ListOptions{ResourceVersion: rv}); err == nil {
+					w.Stop()
+				}
+
+				want := []request{{tt.path, rv, ""}, {tt.path, rv, "true"}}
+				mu.Lock()
+				got := slices.Clone(requests)
+				mu.Unlock()
+				if !slices.Equal(got, want) {
+					t.Errorf("resourceVersion %q: requests = %+v, want %+v", rv, got, want)
+				}
 			}
 		})
 	}
