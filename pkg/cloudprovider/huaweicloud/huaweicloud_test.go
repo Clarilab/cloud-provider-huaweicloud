@@ -453,7 +453,7 @@ type jobQueue struct {
 	jobs []common.JobHandle
 }
 
-func (q *jobQueue) submit(job common.JobHandle) bool {
+func (q *jobQueue) submit(job common.JobHandle, _ func()) bool {
 	q.jobs = append(q.jobs, job)
 	return true
 }
@@ -551,7 +551,7 @@ func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
 	}
 
 	expectPanic("submit", func() {
-		q.schedule(key, endpointUpdate, func(common.JobHandle) bool { panic("example submit failure") }, func(string) {})
+		q.schedule(key, endpointUpdate, func(common.JobHandle, func()) bool { panic("example submit failure") }, func(string) {})
 	})
 
 	var jobs jobQueue
@@ -571,9 +571,9 @@ func TestSliceReconcileQueueReleasesKeyOnRejectedSubmit(t *testing.T) {
 	stoppedPool.Start()
 	stoppedPool.Stop()
 
-	rejects := map[string]func(common.JobHandle) bool{
-		"rejecting submit": func(common.JobHandle) bool { return false },
-		"stopped pool":     stoppedPool.Submit,
+	rejects := map[string]func(common.JobHandle, func()) bool{
+		"rejecting submit": func(common.JobHandle, func()) bool { return false },
+		"stopped pool":     stoppedPool.SubmitWithOnDrop,
 	}
 	for name, reject := range rejects {
 		t.Run(name, func(t *testing.T) {
@@ -593,10 +593,41 @@ func TestSliceReconcileQueueReleasesKeyOnRejectedSubmit(t *testing.T) {
 	}
 }
 
+func TestSliceReconcileQueueReleasesKeyOnDroppedJob(t *testing.T) {
+	const key = "example-ns/example-svc"
+	pool := common.NewExecutePool(1)
+	pool.Start()
+
+	// Occupy the only worker, so that the reconcile job stays queued until Stop drops it.
+	blockerStarted, releaseBlocker := make(chan struct{}), make(chan struct{})
+	pool.Submit(func() {
+		close(blockerStarted)
+		<-releaseBlocker
+	})
+	defer close(releaseBlocker)
+	waitFor(t, blockerStarted, "blocker start")
+
+	var q sliceReconcileQueue
+	var ran atomic.Bool
+	if !q.schedule(key, endpointUpdate, pool.SubmitWithOnDrop, func(string) { ran.Store(true) }) {
+		t.Fatal("schedule() = false, want true")
+	}
+	pool.Stop()
+
+	var jobs jobQueue
+	if !q.schedule(key, endpointUpdate, jobs.submit, func(string) {}) {
+		t.Fatal("key not released after the queued job was dropped")
+	}
+	if ran.Load() {
+		t.Error("dropped job ran")
+	}
+}
+
 // startTestPool starts a real common.ExecutePool and stops it when the test ends. The
 // returned submit function counts the submitted jobs and signals on done after each job
 // (including all its runs) returned.
-func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle) bool, submitted *atomic.Int32, done chan struct{}) {
+func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle, func()) bool, submitted *atomic.Int32,
+	done chan struct{}) {
 	t.Helper()
 	pool := common.NewExecutePool(workers)
 	pool.Start()
@@ -604,12 +635,12 @@ func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle) boo
 
 	submitted = &atomic.Int32{}
 	done = make(chan struct{}, 1024)
-	submit = func(job common.JobHandle) bool {
+	submit = func(job common.JobHandle, onDrop func()) bool {
 		submitted.Add(1)
-		return pool.Submit(func() {
+		return pool.SubmitWithOnDrop(func() {
 			job()
 			done <- struct{}{}
-		})
+		}, onDrop)
 	}
 	return submit, submitted, done
 }
@@ -637,7 +668,7 @@ func TestSliceReconcileQueueExecutePool(t *testing.T) {
 		submit(func() {
 			close(blockerStarted)
 			<-releaseBlocker
-		})
+		}, nil)
 		waitFor(t, blockerStarted, "blocker start")
 
 		var runs atomic.Int32

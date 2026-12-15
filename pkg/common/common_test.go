@@ -18,6 +18,8 @@ package common
 
 import (
 	"fmt"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,20 +173,42 @@ func TestExecutePoolStop(t *testing.T) {
 	})
 
 	t.Run("submit blocked on a full queue returns on stop", func(t *testing.T) {
-		pool := &ExecutePool{workerNum: 1, queueCh: make(chan JobHandle, 1), done: make(chan struct{})}
+		pool := newExecutePoolWithQueueSize(1, 1)
 		if !pool.Submit(func() {}) {
 			t.Fatal("Submit() = false, want true")
 		}
+		var ran, dropped atomic.Int32
 		result := make(chan bool)
-		go func() { result <- pool.Submit(func() {}) }()
+		go func() {
+			result <- pool.SubmitWithOnDrop(func() { ran.Add(1) }, func() { dropped.Add(1) })
+		}()
 		pool.Stop()
 		select {
 		case ok := <-result:
-			if ok {
-				t.Error("blocked Submit() = true after Stop(), want false")
+			// Stop drains the queue, so the blocked send may succeed: then the job
+			// counts as queued and is dropped; otherwise it is rejected.
+			if want := int32(0); ok {
+				want = 1
+				if dropped.Load() != want {
+					t.Errorf("queued job after Stop(): onDrop calls = %d, want %d", dropped.Load(), want)
+				}
+			} else if dropped.Load() != want {
+				t.Errorf("rejected job: onDrop calls = %d, want %d", dropped.Load(), want)
 			}
 		case <-time.After(30 * time.Second):
 			t.Fatal("Submit() still blocked after Stop()")
+		}
+		if ran.Load() != 0 {
+			t.Error("job submitted around Stop() ran")
+		}
+	})
+
+	t.Run("submit after stop does not call onDrop", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Stop()
+		dropped := false
+		if pool.SubmitWithOnDrop(func() {}, func() { dropped = true }) || dropped {
+			t.Error("SubmitWithOnDrop() after Stop() accepted the job or called onDrop")
 		}
 	})
 
@@ -210,4 +234,95 @@ func TestExecutePoolStop(t *testing.T) {
 		}
 		waitForJob(t, ran, "a job after the restart")
 	})
+}
+
+// blockWorker occupies the only worker of pool until the returned release function is
+// called; release waits until the blocking job returned.
+func blockWorker(t *testing.T, pool *ExecutePool) (release func()) {
+	t.Helper()
+	started, unblock, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	if !pool.Submit(func() {
+		close(started)
+		<-unblock
+		close(finished)
+	}) {
+		t.Fatal("Submit() = false, want true")
+	}
+	waitForJob(t, started, "the blocking job")
+	return func() {
+		close(unblock)
+		waitForJob(t, finished, "the blocking job to return")
+	}
+}
+
+func TestExecutePoolDropsQueuedJobsOnStop(t *testing.T) {
+	pool := NewExecutePool(1)
+	pool.Start()
+	release := blockWorker(t, pool)
+
+	var ran, dropped atomic.Int32
+	if !pool.SubmitWithOnDrop(func() { ran.Add(1) }, func() { dropped.Add(1) }) {
+		t.Fatal("SubmitWithOnDrop() = false, want true")
+	}
+	pool.Stop()
+	if dropped.Load() != 1 {
+		t.Errorf("onDrop calls after Stop() = %d, want 1", dropped.Load())
+	}
+	release()
+	// Give the worker the chance to (wrongly) pick up the job.
+	time.Sleep(10 * time.Millisecond)
+	if ran.Load() != 0 || dropped.Load() != 1 {
+		t.Errorf("job runs, onDrop calls = %d, %d; want 0, 1", ran.Load(), dropped.Load())
+	}
+}
+
+func TestExecutePoolWorkerDropsJobsReceivedAfterStop(t *testing.T) {
+	// The worker selects between the queue and done; when both are ready it may receive
+	// the job and must drop it. Stop is bypassed (it would drain the queue first). select
+	// picks randomly, so the scenario is repeated: a worker that runs received jobs
+	// after Stop passes all iterations only with probability 2^-20.
+	for i := 0; i < 20; i++ {
+		pool := newExecutePoolWithQueueSize(1, 1)
+		pool.Start()
+		release := blockWorker(t, pool)
+
+		var ran, dropped atomic.Int32
+		pool.queueCh <- queuedJob{run: func() { ran.Add(1) }, onDrop: func() { dropped.Add(1) }}
+		pool.stopOnce.Do(func() { close(pool.done) })
+		release()
+		// The worker now either receives the job or exits; give it time to handle it.
+		deadline := time.Now().Add(20 * time.Millisecond)
+		for ran.Load() == 0 && dropped.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if ran.Load() != 0 {
+			t.Fatalf("iteration %d: job received after Stop() ran", i)
+		}
+		pool.drain()
+	}
+}
+
+func TestExecutePoolStartStopDoesNotLeakGoroutines(t *testing.T) {
+	// Let goroutines of earlier tests exit and register the signal handler once, which
+	// starts a permanent runtime goroutine.
+	warmup := NewExecutePool(1)
+	warmup.Start()
+	warmup.Stop()
+	time.Sleep(50 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < 50; i++ {
+		pool := NewExecutePool(5)
+		pool.Start()
+		pool.Stop()
+	}
+
+	const tolerance = 3
+	deadline := time.Now().Add(30 * time.Second)
+	for runtime.NumGoroutine() > baseline+tolerance && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > baseline+tolerance {
+		t.Errorf("goroutines after 50 Start/Stop cycles = %d, baseline %d (tolerance %d)", n, baseline, tolerance)
+	}
 }

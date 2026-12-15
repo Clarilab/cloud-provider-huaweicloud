@@ -65,11 +65,19 @@ func WaitForCompleted(condition wait.ConditionFunc) error {
 
 type JobHandle func()
 
+// queuedJob is a job in the queue of an ExecutePool. onDrop, if set, is called instead of
+// run if the pool is stopped before a worker runs the job.
+type queuedJob struct {
+	run    JobHandle
+	onDrop func()
+}
+
 // ExecutePool runs submitted jobs on a fixed number of worker goroutines. Stop is
-// permanent: a stopped pool does not start again and rejects new jobs.
+// permanent: a stopped pool does not start again, rejects new jobs and drops the queued
+// ones.
 type ExecutePool struct {
 	workerNum int
-	queueCh   chan JobHandle
+	queueCh   chan queuedJob
 
 	mu sync.Mutex
 	// stopCh stops the workers of the latest Start; nil until the pool was started.
@@ -80,9 +88,13 @@ type ExecutePool struct {
 }
 
 func NewExecutePool(size int) *ExecutePool {
+	return newExecutePoolWithQueueSize(size, MaxPoolSize)
+}
+
+func newExecutePoolWithQueueSize(size, queueSize int) *ExecutePool {
 	return &ExecutePool{
 		workerNum: size,
-		queueCh:   make(chan JobHandle, MaxPoolSize),
+		queueCh:   make(chan queuedJob, queueSize),
 		done:      make(chan struct{}),
 	}
 }
@@ -110,8 +122,15 @@ func (w *ExecutePool) Start() {
 		go func() {
 			for {
 				select {
-				case handler := <-w.queueCh:
-					runJob(handler)
+				case job := <-w.queueCh:
+					// select picks randomly among ready cases, so a worker can receive a
+					// job after Stop; it must not run then (e.g. load balancer writes of a
+					// replica that just lost its leader lease).
+					if w.isStopped() {
+						dropJob(job)
+						continue
+					}
+					runJob(job.run)
 				case <-stopCh:
 					klog.Info("goroutine pool stopping")
 					return
@@ -126,8 +145,13 @@ func (w *ExecutePool) Start() {
 	go func() {
 		exit := make(chan os.Signal, 1)
 		signal.Notify(exit, os.Interrupt, syscall.SIGTERM)
-		<-exit
-		w.Stop()
+		defer signal.Stop(exit)
+		select {
+		case <-exit:
+			w.Stop()
+		case <-stopCh:
+		case <-w.done:
+		}
 	}()
 }
 
@@ -142,6 +166,26 @@ func runJob(job JobHandle) {
 	job()
 }
 
+// dropJob drops a queued job of a stopped pool.
+func dropJob(job queuedJob) {
+	klog.V(4).Info("goroutine pool is stopped, dropping a queued job")
+	if job.onDrop != nil {
+		job.onDrop()
+	}
+}
+
+// drain drops all queued jobs.
+func (w *ExecutePool) drain() {
+	for {
+		select {
+		case job := <-w.queueCh:
+			dropJob(job)
+		default:
+			return
+		}
+	}
+}
+
 func (w *ExecutePool) isStopped() bool {
 	select {
 	case <-w.done:
@@ -151,24 +195,39 @@ func (w *ExecutePool) isStopped() bool {
 	}
 }
 
-// Stop stops the workers. Jobs that are still queued are dropped. It may be called
-// several times and on a pool that was never started.
+// Stop stops the workers and drops the queued jobs, calling their onDrop callbacks
+// (see SubmitWithOnDrop). Jobs that are already running are not interrupted. It may be
+// called several times and on a pool that was never started.
 func (w *ExecutePool) Stop() {
 	w.stopOnce.Do(func() {
 		close(w.done)
 	})
+	w.drain()
 }
 
-// Submit queues work and reports whether it was accepted. It blocks while the queue is
-// full. Work submitted to a stopped pool is rejected (logged, not run); work submitted
-// before Start runs once the pool is started.
+// Submit is SubmitWithOnDrop without a drop callback.
 func (w *ExecutePool) Submit(work JobHandle) bool {
+	return w.SubmitWithOnDrop(work, nil)
+}
+
+// SubmitWithOnDrop queues work and reports whether it was queued. It blocks while the
+// queue is full. Work submitted to a stopped pool is rejected (logged, not run, onDrop
+// not called); work submitted before Start runs once the pool is started. Queued work is
+// dropped if the pool is stopped before a worker picks it up; then onDrop, if not nil,
+// is called instead, exactly once, so that callers can release resources held for the
+// job.
+func (w *ExecutePool) SubmitWithOnDrop(work JobHandle, onDrop func()) bool {
 	if w.isStopped() {
 		klog.Warning("goroutine pool is stopped, dropping the submitted job")
 		return false
 	}
 	select {
-	case w.queueCh <- work:
+	case w.queueCh <- queuedJob{run: work, onDrop: onDrop}:
+		// Stop may have drained the queue between the check above and the send: drop
+		// what is queued now, so that the job does not stay queued forever.
+		if w.isStopped() {
+			w.drain()
+		}
 		return true
 	case <-w.done:
 		klog.Warning("goroutine pool is stopped, dropping the submitted job")

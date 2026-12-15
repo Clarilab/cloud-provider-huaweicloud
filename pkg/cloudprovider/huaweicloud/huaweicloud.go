@@ -667,9 +667,10 @@ type LoadBalancerServiceListener struct {
 	invalidServiceCache *gocache.Cache
 	// sliceReconciles coalesces EndpointSlice-triggered reconciles per Service.
 	sliceReconciles sliceReconcileQueue
-	// submitSliceReconcile submits slice-triggered reconcile jobs and reports whether
-	// the job was accepted. nil means goroutinePool.Submit; tests replace it.
-	submitSliceReconcile func(common.JobHandle) bool
+	// submitSliceReconcile submits slice-triggered reconcile jobs, see
+	// sliceReconcileQueue.schedule. nil means goroutinePool.SubmitWithOnDrop; tests
+	// replace it.
+	submitSliceReconcile func(job common.JobHandle, onDrop func()) bool
 }
 
 // sliceReconcileQueue coalesces EndpointSlice-triggered reconciles per Service key: at
@@ -706,10 +707,13 @@ func mergeSliceEventTypes(cur, next string) string {
 // it submits one and returns whether submit accepted it; otherwise the event is merged
 // into the job's next run and it returns false. The job calls fn with the merged event
 // type until no events are pending; the fn passed with merged events is not used, so all
-// events of a key must pass an equivalent fn. If submit rejects the job (e.g. the pool is
-// stopped) or submit or fn panics, key is released so that later events schedule a new
-// job; a panic propagates.
-func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.JobHandle) bool, fn func(eType string)) bool {
+// events of a key must pass an equivalent fn. submit queues the job and reports whether
+// it was queued; it must call onDrop if a queued job is dropped without running (see
+// common.ExecutePool.SubmitWithOnDrop). If submit rejects or drops the job (e.g. the pool
+// is stopped) or submit or fn panics, key is released so that later events schedule a
+// new job; a panic propagates.
+func (q *sliceReconcileQueue) schedule(key, eType string, submit func(job common.JobHandle, onDrop func()) bool,
+	fn func(eType string)) bool {
 	q.mu.Lock()
 	if st, ok := q.keys[key]; ok {
 		st.eType = mergeSliceEventTypes(st.eType, eType)
@@ -731,7 +735,7 @@ func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.Job
 			q.release(key, st)
 		}
 	}()
-	submitted = submit(func() { q.run(key, st, fn) })
+	submitted = submit(func() { q.run(key, st, fn) }, func() { q.release(key, st) })
 	return submitted
 }
 
@@ -1036,7 +1040,7 @@ func (e *LoadBalancerServiceListener) dispatchSliceEvent(obj interface{}, eType 
 
 	submit := e.submitSliceReconcile
 	if submit == nil {
-		submit = e.goroutinePool.Submit
+		submit = e.goroutinePool.SubmitWithOnDrop
 	}
 	key := namespace + "/" + name
 	scheduled := e.sliceReconciles.schedule(key, eType, submit, func(runType string) {
