@@ -842,9 +842,13 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			AddFunc: func(obj interface{}) {
 				e.forgetInvalidService(obj)
 			},
-			UpdateFunc: func(oldObj, newObj interface{}) {
+			UpdateFunc: func(_, newObj interface{}) {
 				e.forgetInvalidService(newObj)
-				svs, _ := newObj.(*v1.Service)
+				svs, ok := serviceFromObj(newObj)
+				if !ok {
+					klog.V(4).Infof("ignoring Service update event for %T: not a Service", newObj)
+					return
+				}
 				if svs.Spec.LoadBalancerClass == nil || !e.isSupportedSvc(svs) {
 					return
 				}
@@ -857,7 +861,11 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 				})
 			},
 			DeleteFunc: func(obj interface{}) {
-				svs, _ := obj.(*v1.Service)
+				svs, ok := serviceFromObj(obj)
+				if !ok {
+					klog.V(4).Infof("ignoring Service delete event for %T: not a Service", obj)
+					return
+				}
 				if svs.Spec.LoadBalancerClass == nil || !e.isSupportedSvc(svs) {
 					return
 				}
@@ -884,11 +892,26 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 // forgetInvalidService evicts the Service in obj from the not-found cache, so that slice
 // events of a Service recreated with the name of a recently deleted one are not dropped.
 func (e *LoadBalancerServiceListener) forgetInvalidService(obj interface{}) {
-	svc, ok := obj.(*v1.Service)
-	if !ok || svc == nil {
+	svc, ok := serviceFromObj(obj)
+	if !ok {
 		return
 	}
 	e.invalidServiceCache.Delete(svc.Namespace + "/" + svc.Name)
+}
+
+// serviceFromObj returns the Service carried by a Services informer event object. It
+// unwraps cache.DeletedFinalStateUnknown tombstones, which DeleteFunc receives when the
+// watch missed the deletion, and reports false for other objects, including nil and
+// typed-nil Services.
+func serviceFromObj(obj interface{}) (*v1.Service, bool) {
+	if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
+		obj = tombstone.Obj
+	}
+	svc, ok := obj.(*v1.Service)
+	if !ok || svc == nil {
+		return nil, false
+	}
+	return svc, true
 }
 
 func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, handle func(*v1.Service, bool)) {

@@ -340,6 +340,47 @@ func TestServiceKeyFromSliceObj(t *testing.T) {
 	}
 }
 
+func TestServiceFromObj(t *testing.T) {
+	svc := newTestLBService("example-ns", "example-svc")
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "example-svc-abcde", Namespace: "example-ns"},
+	}
+
+	tests := []struct {
+		name string
+		obj  interface{}
+		want *v1.Service
+	}{
+		{name: "service", obj: svc, want: svc},
+		{
+			name: "tombstone wrapping a service",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc", Obj: svc},
+			want: svc,
+		},
+		{
+			name: "tombstone wrapping a non-service object",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc-abcde", Obj: slice},
+		},
+		{name: "tombstone wrapping nil", obj: cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc"}},
+		{
+			name: "tombstone wrapping a typed nil service",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc", Obj: (*v1.Service)(nil)},
+		},
+		{name: "unrelated type", obj: slice},
+		{name: "nil object", obj: nil},
+		{name: "typed nil service", obj: (*v1.Service)(nil)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := serviceFromObj(tt.obj)
+			if got != tt.want || ok != (tt.want != nil) {
+				t.Errorf("serviceFromObj() = %p, %v; want %p, %v", got, ok, tt.want, tt.want != nil)
+			}
+		})
+	}
+}
+
 // jobQueue is a fake pool submit function that only queues jobs, so that tests can run
 // them deterministically.
 type jobQueue struct {
