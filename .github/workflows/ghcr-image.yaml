@@ -4,7 +4,7 @@ name: image to ghcr.io
 # The Dockerfile cross-compiles on $BUILDPLATFORM, so no QEMU is needed.
 # Images are published only for release tags (v*), never for branch pushes,
 # so every published image tag is an immutable, versioned release.
-# Pull requests into main only build (no push) to catch build breakage early.
+# Pull requests into main and feat/** only build (no push) to catch build breakage early.
 on:
   push:
     tags:
@@ -12,6 +12,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'feat/**'
 
 env:
   IMAGE: ghcr.io/clarilab/huawei-cloud-controller-manager
