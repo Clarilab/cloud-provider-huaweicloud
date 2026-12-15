@@ -392,7 +392,10 @@ func removeFromNodeAddresses(addresses *[]v1.NodeAddress, removeAddresses ...v1.
 
 func (e *EcsClient) wrapper(handler func(*ecs.EcsClient) (interface{}, error), args ...interface{}) error {
 	return commonWrapper(func() (interface{}, error) {
-		hc := e.AuthOpts.GetHcClient("ecs")
+		hc, err := e.AuthOpts.GetHcClient("ecs")
+		if err != nil {
+			return nil, err
+		}
 		return handler(ecs.NewEcsClient(hc))
 	}, OKCodes, args...)
 }
