@@ -23,27 +23,12 @@ import (
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 )
 
-// newTestServiceListener returns a LoadBalancerServiceListener whose kube client answers
-// Service GETs in-process: getService receives the requested Service name and returns the
-// Service, or nil for a 404. The returned counter counts the Service GETs.
-func newTestServiceListener(t *testing.T, getService func(name string) *v1.Service) (*LoadBalancerServiceListener, *atomic.Int32) {
+// newTestKubeClient returns a kube client whose requests are answered in-process by
+// respond, which returns the HTTP status code and the object to encode as JSON.
+func newTestKubeClient(t *testing.T, respond func(r *http.Request) (int, interface{})) *corev1.CoreV1Client {
 	t.Helper()
-	gets := &atomic.Int32{}
 	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		gets.Add(1)
-		name := path.Base(r.URL.Path)
-		var body interface{}
-		status := http.StatusOK
-		if svc := getService(name); svc != nil {
-			svc = svc.DeepCopy()
-			svc.APIVersion, svc.Kind = "v1", "Service"
-			body = svc
-		} else {
-			st := apierrors.NewNotFound(v1.Resource("services"), name).ErrStatus
-			st.APIVersion, st.Kind = "v1", "Status"
-			body = st
-			status = http.StatusNotFound
-		}
+		status, body := respond(r)
 		rec := httptest.NewRecorder()
 		rec.Header().Set("Content-Type", "application/json")
 		rec.WriteHeader(status)
@@ -60,6 +45,37 @@ func newTestServiceListener(t *testing.T, getService func(name string) *v1.Servi
 	if err != nil {
 		t.Fatalf("failed to create kube client: %v", err)
 	}
+	return kubeClient
+}
+
+// serviceResponse returns an API server response for svc.
+func serviceResponse(svc *v1.Service) (int, interface{}) {
+	svc = svc.DeepCopy()
+	svc.APIVersion, svc.Kind = "v1", "Service"
+	return http.StatusOK, svc
+}
+
+// statusResponse returns an API server error response for err.
+func statusResponse(err *apierrors.StatusError) (int, interface{}) {
+	st := err.ErrStatus
+	st.APIVersion, st.Kind = "v1", "Status"
+	return int(st.Code), &st
+}
+
+// newTestServiceListener returns a LoadBalancerServiceListener whose kube client answers
+// Service GETs in-process: getService receives the requested Service name and returns the
+// Service, or nil for a 404. The returned counter counts the Service GETs.
+func newTestServiceListener(t *testing.T, getService func(name string) *v1.Service) (*LoadBalancerServiceListener, *atomic.Int32) {
+	t.Helper()
+	gets := &atomic.Int32{}
+	kubeClient := newTestKubeClient(t, func(r *http.Request) (int, interface{}) {
+		gets.Add(1)
+		name := path.Base(r.URL.Path)
+		if svc := getService(name); svc != nil {
+			return serviceResponse(svc)
+		}
+		return statusResponse(apierrors.NewNotFound(v1.Resource("services"), name))
+	})
 	return &LoadBalancerServiceListener{
 		Basic:               Basic{loadbalancerOpts: &config.LoadBalancerOptions{}},
 		kubeClient:          kubeClient,

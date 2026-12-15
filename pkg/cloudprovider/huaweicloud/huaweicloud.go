@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -994,70 +995,7 @@ func (h *CloudProvider) listenerDeploy() error {
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
-			klog.Infof("Got service %s/%s using loadbalancer class %s",
-				service.Namespace, service.Name, utils.ToString(service.Spec.LoadBalancerClass))
-
-			if !h.isSupportedSvc(service) {
-				return
-			}
-
-			if isDelete {
-				err := h.EnsureLoadBalancerDeleted(context.TODO(), clusterName, service)
-				if err != nil {
-					klog.Errorf("failed to delete loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
-					eventMsg := fmt.Sprintf("failed to clean listener for service: %s/%s, error: %s", service.Namespace, service.Name, err)
-					h.sendEvent("DeleteLoadBalancer", eventMsg, service)
-				}
-				return
-			}
-
-			// With foreground deletion the Service still exists (with a DeletionTimestamp)
-			// while its EndpointSlices are deleted. Updating it now could fall back to
-			// EnsureLoadBalancer below and recreate a load balancer that is being or has
-			// already been removed. The Services informer DeleteFunc cleans up once the
-			// Service object is gone.
-			if service.DeletionTimestamp != nil {
-				klog.V(4).Infof("Service %s/%s is being deleted, skipping load balancer update",
-					service.Namespace, service.Name)
-				return
-			}
-
-			nodeList, err := h.kubeClient.Nodes().List(context.TODO(), metav1.ListOptions{})
-			if err != nil {
-				klog.Errorf("failed to query node list: %s", err)
-			}
-			nodes := make([]*v1.Node, 0, len(nodeList.Items))
-			for _, n := range nodeList.Items {
-				node := n
-				nodes = append(nodes, &node)
-			}
-
-			h.sendEvent("UpdateLoadBalancer", "Endpoints changed, start updating", service)
-
-			err = h.UpdateLoadBalancer(context.TODO(), clusterName, service, nodes)
-			if err == nil {
-				lbStatus, exists, err := h.GetLoadBalancer(context.TODO(), clusterName, service)
-				if err != nil || !exists {
-					klog.Errorf("failed to get loadBalancer, service: %s/%s, exists: %v, error: %s", service.Namespace, service.Name, exists, err)
-					return
-				}
-				h.updateService(service, lbStatus)
-				return
-			}
-
-			// An error occurred while updating.
-			if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
-				lbStatus, err := h.EnsureLoadBalancer(context.TODO(), clusterName, service, nodes)
-				if err != nil {
-					klog.Errorf("failed to ensure loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
-					return
-				}
-				h.updateService(service, lbStatus)
-				return
-			}
-
-			klog.Errorf("failed to synchronization endpoint, service: %s/%s, error: %s",
-				service.Namespace, service.Name, err)
+			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
 	}, func() {
 		listener.goroutinePool.Stop()
@@ -1066,6 +1004,131 @@ func (h *CloudProvider) listenerDeploy() error {
 	})
 
 	return nil
+}
+
+// loadBalancerReconciler is the part of CloudProvider that reconcileServiceLoadBalancer
+// uses. It is an interface so that the reconcile can be tested without Huawei Cloud
+// clients.
+type loadBalancerReconciler interface {
+	isSupportedSvc(service *v1.Service) bool
+	GetLoadBalancer(ctx context.Context, clusterName string, service *v1.Service) (*v1.LoadBalancerStatus, bool, error)
+	EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error)
+	UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error
+	EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error
+	sendEvent(reason, msg string, service *v1.Service)
+	updateService(service *v1.Service, lbStatus *v1.LoadBalancerStatus)
+}
+
+// reconcileServiceLoadBalancer reconciles the load balancer of service for the
+// EndpointSlice and Services listeners: it deletes it if isDelete is set, and updates
+// it (or recreates it if it is missing) otherwise.
+func (h *CloudProvider) reconcileServiceLoadBalancer(clusterName string, service *v1.Service, isDelete bool) {
+	reconcileServiceLoadBalancer(context.TODO(), h, h.kubeClient, clusterName, service, isDelete)
+}
+
+// nolint: revive // isDelete is the flag of the listeners' handle(service, isDelete) callback.
+func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler, kubeClient corev1.CoreV1Interface,
+	clusterName string, service *v1.Service, isDelete bool) {
+	klog.Infof("Got service %s/%s using loadbalancer class %s",
+		service.Namespace, service.Name, utils.ToString(service.Spec.LoadBalancerClass))
+
+	if !lb.isSupportedSvc(service) {
+		return
+	}
+
+	if isDelete {
+		err := lb.EnsureLoadBalancerDeleted(ctx, clusterName, service)
+		if err != nil {
+			klog.Errorf("failed to delete loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
+			eventMsg := fmt.Sprintf("failed to clean listener for service: %s/%s, error: %s", service.Namespace, service.Name, err)
+			lb.sendEvent("DeleteLoadBalancer", eventMsg, service)
+		}
+		return
+	}
+
+	// With foreground deletion the Service still exists (with a DeletionTimestamp)
+	// while its EndpointSlices are deleted. Updating it now could fall back to
+	// EnsureLoadBalancer below and recreate a load balancer that is being or has
+	// already been removed. The Services informer DeleteFunc cleans up once the
+	// Service object is gone.
+	if service.DeletionTimestamp != nil {
+		klog.V(4).Infof("Service %s/%s is being deleted, skipping load balancer update",
+			service.Namespace, service.Name)
+		return
+	}
+
+	nodeList, err := kubeClient.Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		// TODO(k8s-1.37 follow-up): client-go returns an empty, non-nil list on error, so
+		// this continues and calls UpdateLoadBalancer / EnsureLoadBalancer without any
+		// nodes. Return here instead.
+		klog.Errorf("failed to query node list: %s", err)
+	}
+	nodes := make([]*v1.Node, 0, len(nodeList.Items))
+	for _, n := range nodeList.Items {
+		node := n
+		nodes = append(nodes, &node)
+	}
+
+	lb.sendEvent("UpdateLoadBalancer", "Endpoints changed, start updating", service)
+
+	err = lb.UpdateLoadBalancer(ctx, clusterName, service, nodes)
+	if err == nil {
+		lbStatus, exists, err := lb.GetLoadBalancer(ctx, clusterName, service)
+		if err != nil || !exists {
+			klog.Errorf("failed to get loadBalancer, service: %s/%s, exists: %v, error: %s", service.Namespace, service.Name, exists, err)
+			return
+		}
+		lb.updateService(service, lbStatus)
+		return
+	}
+
+	// An error occurred while updating.
+	if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
+		fresh, ok := serviceForRecreate(ctx, kubeClient, service)
+		if !ok {
+			return
+		}
+		lbStatus, err := lb.EnsureLoadBalancer(ctx, clusterName, fresh, nodes)
+		if err != nil {
+			klog.Errorf("failed to ensure loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
+			return
+		}
+		lb.updateService(fresh, lbStatus)
+		return
+	}
+
+	klog.Errorf("failed to synchronization endpoint, service: %s/%s, error: %s",
+		service.Namespace, service.Name, err)
+}
+
+// serviceForRecreate re-reads service before its missing load balancer is recreated,
+// because the object being reconciled can be stale: the reconcile may have waited on the
+// per-service lock while EnsureLoadBalancerDeleted removed the load balancer, or a pool
+// worker may run an older Service update after the deletion was handled. It reports false,
+// and the load balancer must not be recreated, if the Service is gone, is being deleted,
+// was recreated (different UID; the new Service gets its own events) or cannot be read.
+func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, service *v1.Service) (*v1.Service, bool) {
+	fresh, err := kubeClient.Services(service.Namespace).Get(ctx, service.Name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		klog.Infof("Service %s/%s no longer exists, not recreating its load balancer",
+			service.Namespace, service.Name)
+		return nil, false
+	case err != nil:
+		klog.Errorf("failed to re-read service %s/%s, not recreating its load balancer: %s",
+			service.Namespace, service.Name, err)
+		return nil, false
+	case fresh.DeletionTimestamp != nil:
+		klog.Infof("Service %s/%s is being deleted, not recreating its load balancer",
+			service.Namespace, service.Name)
+		return nil, false
+	case fresh.UID != service.UID:
+		klog.Infof("Service %s/%s was recreated (UID %s, reconciled UID %s), not recreating the load balancer of the old one",
+			service.Namespace, service.Name, fresh.UID, service.UID)
+		return nil, false
+	}
+	return fresh, true
 }
 
 func leaderElection(id string, restConfig *rest.Config, recorder record.EventRecorder, onSuccess func(context.Context), onStop func()) {
