@@ -55,17 +55,17 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 	}
 	nodeInformer := cache.NewSharedIndexInformer(
 		&cache.ListWatch{
-			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
 					options.ResourceVersion = nodeList.ResourceVersion
 				}
-				return s.kubeClient.Nodes().List(context.TODO(), options)
+				return s.kubeClient.Nodes().List(ctx, options)
 			},
-			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
 					options.ResourceVersion = nodeList.ResourceVersion
 				}
-				return s.kubeClient.Nodes().Watch(context.TODO(), options)
+				return s.kubeClient.Nodes().Watch(ctx, options)
 			},
 		},
 		&v1.Node{},

@@ -683,17 +683,17 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 
 		serviceInformer := cache.NewSharedIndexInformer(
 			&cache.ListWatch{
-				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
 						options.ResourceVersion = endpointsList.ResourceVersion
 					}
-					return e.kubeClient.Services(metav1.NamespaceAll).List(context.TODO(), options)
+					return e.kubeClient.Services(metav1.NamespaceAll).List(ctx, options)
 				},
-				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
 						options.ResourceVersion = endpointsList.ResourceVersion
 					}
-					return e.kubeClient.Services(metav1.NamespaceAll).Watch(context.TODO(), options)
+					return e.kubeClient.Services(metav1.NamespaceAll).Watch(ctx, options)
 				},
 			},
 			&v1.Service{},
