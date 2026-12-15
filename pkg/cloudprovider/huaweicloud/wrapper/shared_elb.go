@@ -26,7 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	wpmodel "sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper/model"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
@@ -193,7 +193,7 @@ func (s *SharedLoadBalanceClient) UpdateListener(id string, req *model.UpdateLis
 // nolint: revive
 func (s *SharedLoadBalanceClient) DeleteListener(elbID string, listenerID string) error {
 	// Check pools bound to this listener
-	pools, err := s.ListPools(&model.ListPoolsRequest{LoadbalancerId: pointer.String(elbID)})
+	pools, err := s.ListPools(&model.ListPoolsRequest{LoadbalancerId: ptr.To(elbID)})
 	if err != nil {
 		return err
 	}

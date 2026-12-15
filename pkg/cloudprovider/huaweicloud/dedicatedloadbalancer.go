@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	elbmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/elb/v3/model"
 
@@ -218,7 +218,7 @@ func (d *DedicatedLoadBalancer) createLoadbalancer(clusterName, subnetID string,
 		Name:                 &name,
 		AvailabilityZoneList: availabilityZoneList,
 		VipSubnetCidrId:      &subnetID,
-		Provider:             pointer.String("vlb"),
+		Provider:             ptr.To("vlb"),
 		Description:          &desc,
 	}
 	enableCrossVpc := getBoolFromSvsAnnotation(service, ElbEnableCrossVpc, d.loadbalancerOpts.EnableCrossVpc)
@@ -335,15 +335,15 @@ func (d *DedicatedLoadBalancer) createListener(loadbalancerID string, service *v
 	}
 
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, d.loadbalancerOpts.IdleTimeout); timeout != 0 {
-		createOpt.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		createOpt.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 
 	if protocol == ProtocolHTTP || protocol == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, d.loadbalancerOpts.RequestTimeout); timeout != 0 {
-			createOpt.ClientTimeout = pointer.Int32(int32(timeout))
+			createOpt.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, d.loadbalancerOpts.ResponseTimeout); timeout != 0 {
-			createOpt.MemberTimeout = pointer.Int32(int32(timeout))
+			createOpt.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
@@ -373,7 +373,7 @@ func (d *DedicatedLoadBalancer) updateListener(listener *elbmodel.Listener, serv
 	}
 
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, d.loadbalancerOpts.IdleTimeout); timeout != 0 {
-		updateOpts.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		updateOpts.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 
 	if protocol == ProtocolTerminatedHTTPS {
@@ -385,10 +385,10 @@ func (d *DedicatedLoadBalancer) updateListener(listener *elbmodel.Listener, serv
 
 	if protocol == ProtocolHTTP || protocol == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, d.loadbalancerOpts.RequestTimeout); timeout != 0 {
-			updateOpts.ClientTimeout = pointer.Int32(int32(timeout))
+			updateOpts.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, d.loadbalancerOpts.ResponseTimeout); timeout != 0 {
-			updateOpts.MemberTimeout = pointer.Int32(int32(timeout))
+			updateOpts.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
