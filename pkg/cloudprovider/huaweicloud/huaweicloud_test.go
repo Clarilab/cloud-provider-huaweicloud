@@ -1018,6 +1018,29 @@ func TestListenerStopFunc(t *testing.T) {
 			t.Error("pool accepted a job after the listeners were stopped")
 		}
 	})
+
+	t.Run("informers are stopped before the pool", func(t *testing.T) {
+		// The pool is not started, so the queued job stays queued and its onDrop runs
+		// synchronously inside the pool's Stop: it observes which informers were
+		// already stopped at that time.
+		listener, secListener := newListeners()
+		var poolStopped, informersStopped atomic.Bool
+		if !listener.goroutinePool.SubmitWithOnDrop(func() { t.Error("queued job ran") }, func() {
+			poolStopped.Store(true)
+			informersStopped.Store(isClosed(listener.stopChannel) && isClosed(secListener.stopChannel))
+		}) {
+			t.Fatal("SubmitWithOnDrop() = false, want true")
+		}
+		var started atomic.Bool
+		started.Store(true)
+		listenerStopFunc(&started, listener, secListener)()
+		if !poolStopped.Load() {
+			t.Fatal("pool was not stopped")
+		}
+		if !informersStopped.Load() {
+			t.Error("pool was stopped before both informer stop channels were closed")
+		}
+	})
 }
 
 func TestLeaderCallbacks(t *testing.T) {

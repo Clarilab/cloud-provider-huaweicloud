@@ -877,10 +877,13 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 }
 
 // endpointSliceListWatch returns the ListWatch of the EndpointSlice informer. The
-// options, including the ResourceVersion, are passed through unchanged: the reflector
-// lists from "0" (watch cache) or the last synced version, and from "" (a consistent
-// read) after that version became unavailable, e.g. after etcd compaction. Overriding
-// "" or "0" with a fixed version makes these relists fail with 410 Gone forever.
+// options, including the ResourceVersion, are passed through unchanged. The reflector
+// first lists from "0" (watch cache); a relist (e.g. after the watch ended with 410 Gone)
+// first uses the last observed ResourceVersion, and only if that LIST fails with 410
+// Expired (or "too large resource version", e.g. after etcd compaction) it retries with
+// "" (a consistent read) - see Reflector.list and relistResourceVersion in
+// vendor/k8s.io/client-go/tools/cache/reflector.go. Overriding "" or "0" with a fixed
+// version made that retry, and every later one, fail with 410 again.
 func endpointSliceListWatch(client discoveryclient.EndpointSlicesGetter) *cache.ListWatch {
 	return &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
