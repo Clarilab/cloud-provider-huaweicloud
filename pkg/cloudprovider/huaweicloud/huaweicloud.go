@@ -23,6 +23,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ecsmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2/model"
@@ -658,15 +659,18 @@ type LoadBalancerServiceListener struct {
 	Basic
 	kubeClient  *corev1.CoreV1Client
 	stopChannel chan struct{}
+	// stopOnce closes stopChannel, which is shared by the EndpointSlice and Services
+	// informers.
+	stopOnce sync.Once
 
 	goroutinePool       *common.ExecutePool
 	serviceCache        map[string]*v1.Service
 	invalidServiceCache *gocache.Cache
 	// sliceReconciles coalesces EndpointSlice-triggered reconciles per Service.
 	sliceReconciles sliceReconcileQueue
-	// submitSliceReconcile submits slice-triggered reconcile jobs. nil means
-	// goroutinePool.Submit; tests replace it.
-	submitSliceReconcile func(common.JobHandle)
+	// submitSliceReconcile submits slice-triggered reconcile jobs and reports whether
+	// the job was accepted. nil means goroutinePool.Submit; tests replace it.
+	submitSliceReconcile func(common.JobHandle) bool
 }
 
 // sliceReconcileQueue coalesces EndpointSlice-triggered reconciles per Service key: at
@@ -700,12 +704,13 @@ func mergeSliceEventTypes(cur, next string) string {
 }
 
 // schedule records an event of type eType for key. If key has no queued or running job,
-// it submits one and returns true; otherwise the event is merged into the job's next run
-// and it returns false. The job calls fn with the merged event type until no events are
-// pending; the fn passed with merged events is not used, so all events of a key must pass
-// an equivalent fn. If submit or fn panics, key is released so that later events
-// schedule a new job, and the panic propagates.
-func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.JobHandle), fn func(eType string)) bool {
+// it submits one and returns whether submit accepted it; otherwise the event is merged
+// into the job's next run and it returns false. The job calls fn with the merged event
+// type until no events are pending; the fn passed with merged events is not used, so all
+// events of a key must pass an equivalent fn. If submit rejects the job (e.g. the pool is
+// stopped) or submit or fn panics, key is released so that later events schedule a new
+// job; a panic propagates.
+func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.JobHandle) bool, fn func(eType string)) bool {
 	q.mu.Lock()
 	if st, ok := q.keys[key]; ok {
 		st.eType = mergeSliceEventTypes(st.eType, eType)
@@ -727,9 +732,8 @@ func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.Job
 			q.release(key, st)
 		}
 	}()
-	submit(func() { q.run(key, st, fn) })
-	submitted = true
-	return true
+	submitted = submit(func() { q.run(key, st, fn) })
+	return submitted
 }
 
 // run calls fn until no events are pending for key, then releases key.
@@ -765,9 +769,14 @@ func (q *sliceReconcileQueue) release(key string, st *sliceReconcileState) {
 	}
 }
 
+// stopListenerSlice stops the EndpointSlice and Services informers. Closing the shared
+// stopChannel (instead of sending one value, which only one receiver gets) stops both;
+// it may be called several times.
 func (e *LoadBalancerServiceListener) stopListenerSlice() {
-	klog.Warningf("Stop listening to Endpoints")
-	e.stopChannel <- struct{}{}
+	e.stopOnce.Do(func() {
+		klog.Warningf("Stop listening to Endpoints")
+		close(e.stopChannel)
+	})
 }
 
 // nolint: revive
@@ -1047,7 +1056,7 @@ func (h *CloudProvider) listenerDeploy() error {
 	listener := LoadBalancerServiceListener{
 		Basic:       h.Basic,
 		kubeClient:  h.kubeClient,
-		stopChannel: make(chan struct{}, 1),
+		stopChannel: make(chan struct{}),
 
 		goroutinePool:       common.NewExecutePool(5),
 		serviceCache:        make(map[string]*v1.Service),
@@ -1059,7 +1068,7 @@ func (h *CloudProvider) listenerDeploy() error {
 		ecsClient:       h.ecsClient,
 		securityGroupID: h.cloudConfig.VpcOpts.SecurityGroupID,
 
-		stopChannel: make(chan struct{}, 1),
+		stopChannel: make(chan struct{}),
 	}
 
 	clusterName := h.cloudControllerManagerOpts.KubeCloudShared.ClusterName
@@ -1068,19 +1077,37 @@ func (h *CloudProvider) listenerDeploy() error {
 		return fmt.Errorf("failed to elect leader in listener EndpointSlice : %s", err)
 	}
 
+	var started atomic.Bool
 	go leaderElection(id, h.restConfig, h.eventRecorder, func(_ context.Context) {
+		started.Store(true)
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
 			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
-	}, func() {
-		listener.goroutinePool.Stop()
-		listener.stopListenerSlice()
-		secListener.stopSecurityGroupListener()
-	})
+	}, listenerStopFunc(&started, &listener, secListener))
 
 	return nil
+}
+
+// listenerStopFunc returns the leader election stop callback of the listeners. started
+// reports whether this replica started leading. The callback is also called on replicas
+// that never led (OnNewLeader with another identity, OnStoppedLeading after an
+// unsuccessful acquire); it does nothing there, because the closed stop channels and the
+// stopped pool would break the listeners if the replica takes over later. Otherwise it
+// stops the informers before the pool, so that they do not submit to a stopped pool. It
+// may be called several times.
+func listenerStopFunc(started *atomic.Bool, listener *LoadBalancerServiceListener,
+	secListener *SecurityGroupListener) func() {
+	return func() {
+		if !started.Load() {
+			klog.V(4).Info("listeners were not started, nothing to stop")
+			return
+		}
+		listener.stopListenerSlice()
+		secListener.stopSecurityGroupListener()
+		listener.goroutinePool.Stop()
+	}
 }
 
 // loadBalancerReconciler is the part of CloudProvider that reconcileServiceLoadBalancer

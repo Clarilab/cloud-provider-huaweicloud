@@ -2,6 +2,7 @@ package huaweicloud
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ type SecurityGroupListener struct {
 	securityGroupID string
 
 	stopChannel chan struct{}
+	stopOnce    sync.Once
 }
 
 // nolint: revive
@@ -122,7 +124,12 @@ func nodeListWatch(client corev1.NodesGetter) *cache.ListWatch {
 	}
 }
 
+// stopSecurityGroupListener stops the Node informer. Closing stopChannel (instead of
+// sending one value, which only one of the informer's goroutines receives) stops it
+// completely; it may be called several times.
 func (s *SecurityGroupListener) stopSecurityGroupListener() {
-	klog.Warningf("Stop listening to Security Group")
-	s.stopChannel <- struct{}{}
+	s.stopOnce.Do(func() {
+		klog.Warningf("Stop listening to Security Group")
+		close(s.stopChannel)
+	})
 }

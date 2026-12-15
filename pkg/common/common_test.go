@@ -19,6 +19,7 @@ package common
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/sdkerr"
 	"google.golang.org/grpc/codes"
@@ -111,4 +112,102 @@ func TestWaitForCompleted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// waitForJob fails the test if ch does not deliver within a generous bound.
+func waitForJob(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestExecutePoolRecoversPanics(t *testing.T) {
+	pool := NewExecutePool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	if !pool.Submit(func() { panic("example job failure") }) {
+		t.Fatal("Submit() = false, want true")
+	}
+	// The single worker survives the panic and runs the next job.
+	ran := make(chan struct{})
+	if !pool.Submit(func() { close(ran) }) {
+		t.Fatal("Submit() = false, want true")
+	}
+	waitForJob(t, ran, "the job after the panicking one")
+}
+
+func TestExecutePoolStop(t *testing.T) {
+	t.Run("double stop", func(t *testing.T) {
+		pool := NewExecutePool(2)
+		pool.Start()
+		pool.Stop()
+		pool.Stop()
+	})
+
+	t.Run("submit after stop", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Start()
+		pool.Stop()
+		ran := false
+		if pool.Submit(func() { ran = true }) {
+			t.Error("Submit() after Stop() = true, want false")
+		}
+		if ran {
+			t.Error("job submitted after Stop() ran synchronously")
+		}
+	})
+
+	t.Run("stop before start", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Stop() // must not block
+		pool.Start()
+		if pool.Submit(func() {}) {
+			t.Error("Submit() on a pool stopped before Start() = true, want false")
+		}
+	})
+
+	t.Run("submit blocked on a full queue returns on stop", func(t *testing.T) {
+		pool := &ExecutePool{workerNum: 1, queueCh: make(chan JobHandle, 1), done: make(chan struct{})}
+		if !pool.Submit(func() {}) {
+			t.Fatal("Submit() = false, want true")
+		}
+		result := make(chan bool)
+		go func() { result <- pool.Submit(func() {}) }()
+		pool.Stop()
+		select {
+		case ok := <-result:
+			if ok {
+				t.Error("blocked Submit() = true after Stop(), want false")
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("Submit() still blocked after Stop()")
+		}
+	})
+
+	t.Run("jobs submitted before start run after start", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		defer pool.Stop()
+		ran := make(chan struct{})
+		if !pool.Submit(func() { close(ran) }) {
+			t.Fatal("Submit() = false, want true")
+		}
+		pool.Start()
+		waitForJob(t, ran, "the job submitted before Start()")
+	})
+
+	t.Run("restart replaces the workers", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		defer pool.Stop()
+		pool.Start()
+		pool.Start()
+		ran := make(chan struct{})
+		if !pool.Submit(func() { close(ran) }) {
+			t.Fatal("Submit() = false, want true")
+		}
+		waitForJob(t, ran, "a job after the restart")
+	})
 }

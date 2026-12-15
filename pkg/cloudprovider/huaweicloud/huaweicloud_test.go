@@ -391,7 +391,10 @@ type jobQueue struct {
 	jobs []common.JobHandle
 }
 
-func (q *jobQueue) submit(job common.JobHandle) { q.jobs = append(q.jobs, job) }
+func (q *jobQueue) submit(job common.JobHandle) bool {
+	q.jobs = append(q.jobs, job)
+	return true
+}
 
 // runNext runs and removes the oldest queued job.
 func (q *jobQueue) runNext(t *testing.T) {
@@ -486,7 +489,7 @@ func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
 	}
 
 	expectPanic("submit", func() {
-		q.schedule(key, endpointUpdate, func(common.JobHandle) { panic("example submit failure") }, func(string) {})
+		q.schedule(key, endpointUpdate, func(common.JobHandle) bool { panic("example submit failure") }, func(string) {})
 	})
 
 	var jobs jobQueue
@@ -500,10 +503,38 @@ func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
 	}
 }
 
+func TestSliceReconcileQueueReleasesKeyOnRejectedSubmit(t *testing.T) {
+	const key = "example-ns/example-svc"
+	stoppedPool := common.NewExecutePool(1)
+	stoppedPool.Start()
+	stoppedPool.Stop()
+
+	rejects := map[string]func(common.JobHandle) bool{
+		"rejecting submit": func(common.JobHandle) bool { return false },
+		"stopped pool":     stoppedPool.Submit,
+	}
+	for name, reject := range rejects {
+		t.Run(name, func(t *testing.T) {
+			var q sliceReconcileQueue
+			ran := false
+			if q.schedule(key, endpointUpdate, reject, func(string) { ran = true }) {
+				t.Fatal("schedule() with a rejected submit = true, want false")
+			}
+			var jobs jobQueue
+			if !q.schedule(key, endpointUpdate, jobs.submit, func(string) {}) {
+				t.Fatal("key not released after the job was rejected")
+			}
+			if ran {
+				t.Error("rejected job ran")
+			}
+		})
+	}
+}
+
 // startTestPool starts a real common.ExecutePool and stops it when the test ends. The
 // returned submit function counts the submitted jobs and signals on done after each job
 // (including all its runs) returned.
-func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle), submitted *atomic.Int32, done chan struct{}) {
+func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle) bool, submitted *atomic.Int32, done chan struct{}) {
 	t.Helper()
 	pool := common.NewExecutePool(workers)
 	pool.Start()
@@ -511,9 +542,9 @@ func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle), su
 
 	submitted = &atomic.Int32{}
 	done = make(chan struct{}, 1024)
-	submit = func(job common.JobHandle) {
+	submit = func(job common.JobHandle) bool {
 		submitted.Add(1)
-		pool.Submit(func() {
+		return pool.Submit(func() {
 			job()
 			done <- struct{}{}
 		})
@@ -849,4 +880,49 @@ func TestListWatchPassesResourceVersionThrough(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListenerStopFunc(t *testing.T) {
+	newListeners := func() (*LoadBalancerServiceListener, *SecurityGroupListener) {
+		return &LoadBalancerServiceListener{stopChannel: make(chan struct{}), goroutinePool: common.NewExecutePool(1)},
+			&SecurityGroupListener{stopChannel: make(chan struct{})}
+	}
+	isClosed := func(ch chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+
+	t.Run("not started", func(t *testing.T) {
+		// Standby replicas get the stop callback without ever leading; they must still
+		// be able to start the listeners when they take over.
+		listener, secListener := newListeners()
+		var started atomic.Bool
+		listenerStopFunc(&started, listener, secListener)()
+		if isClosed(listener.stopChannel) || isClosed(secListener.stopChannel) {
+			t.Error("stop channels closed on a replica that never started the listeners")
+		}
+		if !listener.goroutinePool.Submit(func() {}) {
+			t.Error("pool stopped on a replica that never started the listeners")
+		}
+	})
+
+	t.Run("started", func(t *testing.T) {
+		listener, secListener := newListeners()
+		var started atomic.Bool
+		started.Store(true)
+		stop := listenerStopFunc(&started, listener, secListener)
+		// OnNewLeader and OnStoppedLeading can both call it.
+		stop()
+		stop()
+		if !isClosed(listener.stopChannel) || !isClosed(secListener.stopChannel) {
+			t.Error("stop channels not closed")
+		}
+		if listener.goroutinePool.Submit(func() {}) {
+			t.Error("pool accepted a job after the listeners were stopped")
+		}
+	})
 }
