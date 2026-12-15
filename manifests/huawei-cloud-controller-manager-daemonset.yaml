@@ -17,7 +17,9 @@ spec:
       nodeSelector:
         node-role.kubernetes.io/control-plane: ""
       securityContext:
-        runAsUser: 1001
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
       tolerations:
         - key: node.cloudprovider.kubernetes.io/uninitialized
           value: "true"
