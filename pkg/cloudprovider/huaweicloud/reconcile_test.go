@@ -31,6 +31,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 )
 
 // testLBStatus uses an address from the documentation range 192.0.2.0/24.
@@ -120,7 +122,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 		updateErr    error
 		deleteErr    error
 		freshService func() (int, interface{})
-		wantRequests []string
+		nodesErr     *apierrors.StatusError
 		wantCalls    []string
 	}{
 		{
@@ -199,6 +201,13 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 			wantCalls:    updateOnly,
 		},
 		{
+			// client-go returns an empty list on errors, which must not be applied.
+			name:      "node list error does not update",
+			service:   stale,
+			nodesErr:  apierrors.NewInternalError(errors.New("example internal error")),
+			wantCalls: []string{"sendEvent UpdateLoadBalancerFailed"},
+		},
+		{
 			name:      "service read error does not recreate",
 			service:   stale,
 			updateErr: lbNotFound,
@@ -219,6 +228,8 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 				requests = append(requests, req)
 				mu.Unlock()
 				switch {
+				case req == nodesReq && tt.nodesErr != nil:
+					return statusResponse(tt.nodesErr)
 				case req == nodesReq:
 					return http.StatusOK, &v1.NodeList{
 						TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
@@ -238,7 +249,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 				t.Errorf("calls = %q, want %q", lb.calls, tt.wantCalls)
 			}
 			wantRequests := []string{}
-			if slices.Contains(tt.wantCalls, "UpdateLoadBalancer") {
+			if slices.Contains(tt.wantCalls, "UpdateLoadBalancer") || tt.nodesErr != nil {
 				wantRequests = append(wantRequests, nodesReq)
 			}
 			if tt.freshService != nil {
@@ -269,6 +280,30 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 			case slices.Contains(tt.wantCalls, "updateService"):
 				if lb.patched != tt.service {
 					t.Errorf("updateService() got %p, want the reconciled service %p", lb.patched, tt.service)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateLoadBalancerWithoutNodes(t *testing.T) {
+	// The providers have no cloud clients: the guard must reject the empty node list
+	// before any cloud call (which would panic on the nil clients) and before nodes[0].
+	basic := Basic{loadbalancerOpts: &config.LoadBalancerOptions{}}
+	providers := map[string]interface {
+		UpdateLoadBalancer(context.Context, string, *v1.Service, []*v1.Node) error
+	}{
+		"shared":    &SharedLoadBalancer{Basic: basic},
+		"dedicated": &DedicatedLoadBalancer{Basic: basic},
+	}
+	for name, provider := range providers {
+		t.Run(name, func(t *testing.T) {
+			svc := newTestLBService("example-ns", "example-svc")
+			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
+			for _, nodes := range [][]*v1.Node{nil, {}} {
+				err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, nodes)
+				if err == nil || !strings.Contains(err.Error(), "no available nodes") {
+					t.Errorf("UpdateLoadBalancer(%#v) error = %v, want a no available nodes error", nodes, err)
 				}
 			}
 		})

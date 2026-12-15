@@ -121,10 +121,19 @@ func (l *SharedLoadBalancer) GetLoadBalancerName(_ context.Context, clusterName 
 	return utils.CutString(name, defaultMaxNameLength)
 }
 
-func ensureLoadBalancerValidation(service *v1.Service, nodes []*v1.Node) error {
+// validateNodes returns an error if nodes is empty. The load balancer members are derived
+// from the nodes and the health check uses nodes[0], so an empty list cannot be applied.
+func validateNodes(service *v1.Service, nodes []*v1.Node) error {
 	if len(nodes) == 0 {
 		return fmt.Errorf("there are no available nodes for LoadBalancer service %s/%s",
 			service.Namespace, service.Name)
+	}
+	return nil
+}
+
+func ensureLoadBalancerValidation(service *v1.Service, nodes []*v1.Node) error {
+	if err := validateNodes(service, nodes); err != nil {
+		return err
 	}
 
 	ports := service.Spec.Ports
@@ -919,6 +928,9 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 	klog.Infof("UpdateLoadBalancer: called with service %s/%s, node: %d", service.Namespace, service.Name, len(nodes))
 	if !l.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
+	}
+	if err := validateNodes(service, nodes); err != nil {
+		return err
 	}
 
 	// get exits or create a new ELB instance

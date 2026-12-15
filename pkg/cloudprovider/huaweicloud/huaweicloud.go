@@ -1059,10 +1059,14 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	nodeList, err := kubeClient.Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		// TODO(k8s-1.37 follow-up): client-go returns an empty, non-nil list on error, so
-		// this continues and calls UpdateLoadBalancer / EnsureLoadBalancer without any
-		// nodes. Return here instead.
-		klog.Errorf("failed to query node list: %s", err)
+		// client-go returns an empty, non-nil list on error. Reconciling with it would
+		// remove all backends from the load balancer (or recreate it without any), so
+		// skip this reconcile; the next Service or EndpointSlice event retries.
+		klog.Errorf("failed to query node list, not updating the load balancer of service %s/%s: %s",
+			service.Namespace, service.Name, err)
+		lb.sendEvent("UpdateLoadBalancerFailed",
+			fmt.Sprintf("failed to list nodes, load balancer not updated: %s", err), service)
+		return
 	}
 	nodes := make([]*v1.Node, 0, len(nodeList.Items))
 	for _, n := range nodeList.Items {
