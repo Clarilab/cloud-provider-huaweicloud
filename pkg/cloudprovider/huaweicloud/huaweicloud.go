@@ -664,7 +664,6 @@ type LoadBalancerServiceListener struct {
 	stopOnce sync.Once
 
 	goroutinePool       *common.ExecutePool
-	serviceCache        map[string]*v1.Service
 	invalidServiceCache *gocache.Cache
 	// sliceReconciles coalesces EndpointSlice-triggered reconciles per Service.
 	sliceReconciles sliceReconcileQueue
@@ -694,8 +693,8 @@ type sliceReconcileState struct {
 // mergeSliceEventTypes returns the event type a run handling events of types cur and
 // next is dispatched with. cur is empty if no event is pending yet. endpointDeleted wins
 // so that a run never negative-caches a Service that may have just been deleted;
-// otherwise the latest type is used, which does not matter for the outcome because
-// dispatcher's extra endpointAdded check is already covered by isSupportedSvc.
+// otherwise the latest type is used, which does not matter for the outcome because the
+// dispatcher only distinguishes endpointDeleted from the other types.
 func mergeSliceEventTypes(cur, next string) string {
 	if cur == endpointDeleted || next == endpointDeleted {
 		return endpointDeleted
@@ -774,14 +773,14 @@ func (q *sliceReconcileQueue) release(key string, st *sliceReconcileState) {
 // it may be called several times.
 func (e *LoadBalancerServiceListener) stopListenerSlice() {
 	e.stopOnce.Do(func() {
-		klog.Warningf("Stop listening to Endpoints")
+		klog.Warningf("Stop listening to EndpointSlices and Services")
 		close(e.stopChannel)
 	})
 }
 
 // nolint: revive
 func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Service, bool)) {
-	klog.Infof("starting EndpointListener")
+	klog.Infof("starting EndpointSlice and Services listener")
 	e.goroutinePool.Start()
 
 	for {
@@ -808,7 +807,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
 
-		_, err = endpointSliceInformer.AddEventHandlerWithResyncPeriod(e.sliceEventHandlers(handle), 5*time.Second)
+		_, err = endpointSliceInformer.AddEventHandler(e.sliceEventHandlers(handle))
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -822,7 +821,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
-		_, err = serviceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		_, err = serviceInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
 				e.forgetInvalidService(obj)
 			},
@@ -840,7 +839,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 				klog.Infof("Found service was updated, namespace: %s, name: %s", svs.Namespace, svs.Name)
 
 				e.goroutinePool.Submit(func() {
-					klog.V(4).Infof("process endpoints: %s / %s", svs.Namespace, svs.Name)
+					klog.V(4).Infof("process service: %s / %s", svs.Namespace, svs.Name)
 					handle(svs, false)
 				})
 			},
@@ -856,11 +855,11 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 
 				klog.Infof("Found service was deleted, namespace: %s, name: %s", svs.Namespace, svs.Name)
 				e.goroutinePool.Submit(func() {
-					klog.V(4).Infof("process endpoints: %s / %s", svs.Namespace, svs.Name)
+					klog.V(4).Infof("process service: %s / %s", svs.Namespace, svs.Name)
 					handle(svs, true)
 				})
 			},
-		}, 5*time.Second)
+		})
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -870,7 +869,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 
 		break
 	}
-	klog.Infof("EndpointListener started")
+	klog.Infof("EndpointSlice and Services listener started")
 }
 
 // endpointSliceListWatch returns the ListWatch of the EndpointSlice informer. The
@@ -937,7 +936,7 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 	svc, err := e.kubeClient.Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
 		klog.Errorf("failed to query service, error: %s", err)
-		if eType != endpointDeleted && strings.Contains(err.Error(), "not found") {
+		if eType != endpointDeleted && apierrors.IsNotFound(err) {
 			e.invalidServiceCache.Set(key, err.Error(), 10*time.Minute)
 		}
 		return
@@ -955,9 +954,6 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 
 	klog.Infof("Dispatcher service, namespace: %s, name: %s", namespace, name)
 
-	if eType == endpointAdded && svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass != LoadBalancerClass {
-		return
-	}
 	handle(svc, false)
 }
 
@@ -1059,7 +1055,6 @@ func (h *CloudProvider) listenerDeploy() error {
 		stopChannel: make(chan struct{}),
 
 		goroutinePool:       common.NewExecutePool(5),
-		serviceCache:        make(map[string]*v1.Service),
 		invalidServiceCache: gocache.New(5*time.Minute, 10*time.Minute),
 	}
 
@@ -1178,7 +1173,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		nodes = append(nodes, &node)
 	}
 
-	lb.sendEvent("UpdateLoadBalancer", "Endpoints changed, start updating", service)
+	lb.sendEvent("UpdateLoadBalancer", "Service or EndpointSlices changed, start updating", service)
 
 	err = lb.UpdateLoadBalancer(ctx, clusterName, service, nodes)
 	if err == nil {
@@ -1205,7 +1200,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		return
 	}
 
-	klog.Errorf("failed to synchronization endpoint, service: %s/%s, error: %s",
+	klog.Errorf("failed to update the load balancer backends, service: %s/%s, error: %s",
 		service.Namespace, service.Name, err)
 }
 

@@ -64,7 +64,7 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 	)
 
-	_, err = nodeInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	_, err = nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			kubeNode, ok := obj.(*v1.Node)
 			if !ok {
@@ -102,7 +102,7 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 				klog.Errorf("failed to disassociate security group %s from ECS %s: %s", s.securityGroupID, ecsNode.Id, err)
 			}
 		},
-	}, 5*time.Second)
+	})
 	if err != nil {
 		klog.Errorf("failed to start nodeEventHandler, try again later, error: %s", err)
 		time.Sleep(5 * time.Second)

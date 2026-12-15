@@ -25,6 +25,7 @@ import (
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/utils"
 )
 
 // newTestKubeClient returns a kube client whose requests are answered in-process by
@@ -161,6 +162,66 @@ func TestDispatcherNotFoundCache(t *testing.T) {
 			if gets.Load() != wantGets || handled != wantHandled {
 				t.Fatalf("service GETs, handle() calls = %d, %d; want %d, %d",
 					gets.Load(), handled, wantGets, wantHandled)
+			}
+		})
+	}
+}
+
+func TestDispatcherLoadBalancerClass(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	ours, foreign := LoadBalancerClass, "example.com/other-lb"
+	for _, eType := range []string{endpointAdded, endpointUpdate, endpointDeleted} {
+		for _, tt := range []struct {
+			class      *string
+			wantHandle int
+		}{
+			{class: nil, wantHandle: 1},
+			{class: &ours, wantHandle: 1},
+			// isSupportedSvc rejects foreign classes for every event type.
+			{class: &foreign, wantHandle: 0},
+		} {
+			t.Run(eType+"/"+utils.ToString(tt.class), func(t *testing.T) {
+				svc := newTestLBService(namespace, name)
+				svc.Spec.LoadBalancerClass = tt.class
+				e, _ := newTestServiceListener(t, func(string) *v1.Service { return svc })
+				handled := 0
+				e.dispatcher(namespace, name, eType, func(*v1.Service, bool) { handled++ })
+				if handled != tt.wantHandle {
+					t.Errorf("handle() calls = %d, want %d", handled, tt.wantHandle)
+				}
+			})
+		}
+	}
+}
+
+func TestDispatcherCachesOnlyNotFoundErrors(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	tests := []struct {
+		name      string
+		err       *apierrors.StatusError
+		wantCache bool
+	}{
+		{name: "404", err: apierrors.NewNotFound(v1.Resource("services"), name), wantCache: true},
+		{
+			// Only the status code counts, not the wording of the message.
+			name: "other error mentioning not found",
+			err:  apierrors.NewInternalError(errors.New("example: backend not found")),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &LoadBalancerServiceListener{
+				Basic: Basic{loadbalancerOpts: &config.LoadBalancerOptions{}},
+				kubeClient: newTestKubeClient(t, func(*http.Request) (int, interface{}) {
+					return statusResponse(tt.err)
+				}),
+				invalidServiceCache: gocache.New(5*time.Minute, 10*time.Minute),
+			}
+			e.dispatcher(namespace, name, endpointUpdate, func(*v1.Service, bool) {
+				t.Error("handle() called although the Service GET failed")
+			})
+			if _, cached := e.invalidServiceCache.Get(namespace + "/" + name); cached != tt.wantCache {
+				t.Errorf("not-found cached = %v, want %v", cached, tt.wantCache)
 			}
 		})
 	}
