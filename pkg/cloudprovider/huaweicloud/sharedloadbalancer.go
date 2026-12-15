@@ -121,19 +121,10 @@ func (l *SharedLoadBalancer) GetLoadBalancerName(_ context.Context, clusterName 
 	return utils.CutString(name, defaultMaxNameLength)
 }
 
-// validateNodes returns an error if nodes is empty. The load balancer members are derived
-// from the nodes and the health check uses nodes[0], so an empty list cannot be applied.
-func validateNodes(service *v1.Service, nodes []*v1.Node) error {
+func ensureLoadBalancerValidation(service *v1.Service, nodes []*v1.Node) error {
 	if len(nodes) == 0 {
 		return fmt.Errorf("there are no available nodes for LoadBalancer service %s/%s",
 			service.Namespace, service.Name)
-	}
-	return nil
-}
-
-func ensureLoadBalancerValidation(service *v1.Service, nodes []*v1.Node) error {
-	if err := validateNodes(service, nodes); err != nil {
-		return err
 	}
 
 	ports := service.Spec.Ports
@@ -929,9 +920,6 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 	if !l.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	if err := validateNodes(service, nodes); err != nil {
-		return err
-	}
 
 	// get exits or create a new ELB instance
 	loadbalancer, err := l.getLoadBalancerInstance(ctx, clusterName, service)
@@ -967,11 +955,27 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 		}
 
 		// add or remove health monitor
-		if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
+		if node, ok := healthCheckNode(service, nodes); ok {
+			if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// healthCheckNode returns the node that UpdateLoadBalancer passes to ensureHealthCheck,
+// or false if nodes is empty. The service controller deliberately calls
+// UpdateLoadBalancer with zero hosts (e.g. all nodes are not ready or excluded from
+// external load balancers) and expects the backends to be synced, so an empty list is
+// not an error: the members are synced and only the health check step is skipped.
+func healthCheckNode(service *v1.Service, nodes []*v1.Node) (*v1.Node, bool) {
+	if len(nodes) == 0 {
+		klog.V(2).Infof("UpdateLoadBalancer: no nodes for service %s/%s, skipping the health check update",
+			service.Namespace, service.Name)
+		return nil, false
+	}
+	return nodes[0], true
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer

@@ -886,9 +886,6 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 	if !d.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	if err := validateNodes(service, nodes); err != nil {
-		return err
-	}
 
 	// get exits or create a new ELB instance
 	loadbalancer, err := d.getLoadBalancerInstance(ctx, clusterName, service)
@@ -927,8 +924,10 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 		}
 
 		// add or remove health monitor
-		if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
+		if node, ok := healthCheckNode(service, nodes); ok {
+			if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

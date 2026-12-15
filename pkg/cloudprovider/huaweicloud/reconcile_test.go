@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	cloudprovider "k8s.io/cloud-provider"
 
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/utils/mutexkv"
 )
@@ -545,9 +546,18 @@ func TestRecreateLoadBalancerWaitsForDelete(t *testing.T) {
 }
 
 func TestUpdateLoadBalancerWithoutNodes(t *testing.T) {
-	// The providers have no cloud clients: the guard must reject the empty node list
-	// before any cloud call (which would panic on the nil clients) and before nodes[0].
-	basic := Basic{loadbalancerOpts: &config.LoadBalancerOptions{}}
+	// The service controller calls UpdateLoadBalancer with zero hosts and expects the
+	// backends to be synced, so an empty node list must not be rejected (or panic).
+	// The wrapper clients have no credentials, so the first cloud call fails locally
+	// without any network access; reaching it proves that the empty list was accepted.
+	// The member sync and the skipped health check need an ELB API and are not covered
+	// here; healthCheckNode is tested separately.
+	authOpts := &config.AuthOptions{}
+	basic := Basic{
+		loadbalancerOpts:   &config.LoadBalancerOptions{},
+		sharedELBClient:    &wrapper.SharedLoadBalanceClient{AuthOpts: authOpts},
+		dedicatedELBClient: &wrapper.DedicatedLoadBalanceClient{AuthOpts: authOpts},
+	}
 	providers := map[string]interface {
 		UpdateLoadBalancer(context.Context, string, *v1.Service, []*v1.Node) error
 	}{
@@ -560,9 +570,35 @@ func TestUpdateLoadBalancerWithoutNodes(t *testing.T) {
 			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
 			for _, nodes := range [][]*v1.Node{nil, {}} {
 				err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, nodes)
-				if err == nil || !strings.Contains(err.Error(), "no available nodes") {
-					t.Errorf("UpdateLoadBalancer(%#v) error = %v, want a no available nodes error", nodes, err)
+				if err == nil || !strings.Contains(err.Error(), "failed to build credentials") {
+					t.Errorf("UpdateLoadBalancer(%#v) error = %v, want the error of the first cloud call", nodes, err)
 				}
+				if err != nil && strings.Contains(err.Error(), "no available nodes") {
+					t.Errorf("UpdateLoadBalancer(%#v) rejected the empty node list: %v", nodes, err)
+				}
+			}
+		})
+	}
+}
+
+func TestHealthCheckNode(t *testing.T) {
+	svc := newTestLBService("example-ns", "example-svc")
+	node1 := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "example-node-1"}}
+	node2 := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "example-node-2"}}
+	for _, tt := range []struct {
+		name   string
+		nodes  []*v1.Node
+		want   *v1.Node
+		wantOK bool
+	}{
+		{name: "nil", nodes: nil},
+		{name: "empty", nodes: []*v1.Node{}},
+		{name: "nodes", nodes: []*v1.Node{node1, node2}, want: node1, wantOK: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := healthCheckNode(svc, tt.nodes)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("healthCheckNode() = %v, %v; want %v, %v", got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}
