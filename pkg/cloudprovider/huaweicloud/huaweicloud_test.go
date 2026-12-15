@@ -22,6 +22,7 @@ import (
 	discoveryclient "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/leaderelection"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
@@ -986,4 +987,81 @@ func TestListenerStopFunc(t *testing.T) {
 			t.Error("pool accepted a job after the listeners were stopped")
 		}
 	})
+}
+
+func TestLeaderCallbacks(t *testing.T) {
+	const id = "example-host"
+	const ownIdentity, otherIdentity = id + "_00000000-0000-4000-8000-000000000001", "other-host_00000000-0000-4000-8000-000000000002"
+	newCallbacks := func() (*atomic.Bool, func() []string, leaderelection.LeaderCallbacks) {
+		var mu sync.Mutex
+		calls := []string{}
+		record := func(call string) func() {
+			return func() {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, call)
+			}
+		}
+		get := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(calls)
+		}
+		var started atomic.Bool
+		cb := leaderCallbacks(id, &started, func(context.Context) { record("start")() }, record("stop"), record("exit"))
+		return &started, get, cb
+	}
+
+	tests := []struct {
+		name    string
+		events  func(cb leaderelection.LeaderCallbacks)
+		want    []string
+		started bool
+	}{
+		{
+			name: "leader loses the lease: stop, then exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnNewLeader(ownIdentity)
+				cb.OnStartedLeading(context.Background())
+				cb.OnStoppedLeading()
+			},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			name: "leader sees another leader: stop, exit only once the lease is lost",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnStoppedLeading()
+			},
+			want:    []string{"start", "stop", "stop", "exit"},
+			started: true,
+		},
+		{
+			name: "standby sees a new leader: no stop, no exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnNewLeader(otherIdentity)
+				cb.OnNewLeader(ownIdentity)
+			},
+			want: []string{},
+		},
+		{
+			name:   "stopped without leading: no stop, no exit",
+			events: func(cb leaderelection.LeaderCallbacks) { cb.OnStoppedLeading() },
+			want:   []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started, calls, cb := newCallbacks()
+			tt.events(cb)
+			if got := calls(); !slices.Equal(got, tt.want) {
+				t.Errorf("calls = %q, want %q", got, tt.want)
+			}
+			if started.Load() != tt.started {
+				t.Errorf("started = %v, want %v", started.Load(), tt.started)
+			}
+		})
+	}
 }

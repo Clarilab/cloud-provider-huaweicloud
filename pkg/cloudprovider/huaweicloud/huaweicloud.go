@@ -1073,25 +1073,68 @@ func (h *CloudProvider) listenerDeploy() error {
 	}
 
 	var started atomic.Bool
-	go leaderElection(id, h.restConfig, h.eventRecorder, func(_ context.Context) {
-		started.Store(true)
+	callbacks := leaderCallbacks(id, &started, func(_ context.Context) {
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
 			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
-	}, listenerStopFunc(&started, &listener, secListener))
+	}, listenerStopFunc(&started, &listener, secListener), exitOnLeaderLoss)
+	go leaderElection(id, h.restConfig, h.eventRecorder, callbacks)
 
 	return nil
 }
 
-// listenerStopFunc returns the leader election stop callback of the listeners. started
-// reports whether this replica started leading. The callback is also called on replicas
-// that never led (OnNewLeader with another identity, OnStoppedLeading after an
-// unsuccessful acquire); it does nothing there, because the closed stop channels and the
-// stopped pool would break the listeners if the replica takes over later. Otherwise it
-// stops the informers before the pool, so that they do not submit to a stopped pool. It
-// may be called several times.
+// exitOnLeaderLoss terminates the process after the listener lost its leader lease, like
+// kube-controller-manager does. Tests must not call it.
+var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
+
+// leaderCallbacks returns the leader election callbacks of the listeners. id is the
+// hostname, which prefixes this replica's identity; started is set when this replica
+// starts leading, before onSuccess is called.
+//
+// leaderelection.RunOrDie runs once: it acquires the lease (blocking until then, as the
+// context is never cancelled), renews it and, once renewing fails, calls OnStoppedLeading
+// and returns; it never contends again. A replica that lost the lease therefore stops the
+// listeners with onStop and then calls exit, so that the pod restarts and contends again.
+// OnStoppedLeading without having led only happens if the acquire was cancelled; it is
+// only logged. OnNewLeader with another identity stops the listeners of a replica that
+// led (OnStoppedLeading follows); on a standby replica it does nothing, so that the
+// replica can still take over.
+func leaderCallbacks(id string, started *atomic.Bool, onSuccess func(context.Context),
+	onStop, exit func()) leaderelection.LeaderCallbacks {
+	return leaderelection.LeaderCallbacks{
+		OnStartedLeading: func(ctx context.Context) {
+			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", id)
+			started.Store(true)
+			onSuccess(ctx)
+		},
+		OnStoppedLeading: func() {
+			if !started.Load() {
+				klog.Infof("[Listener EndpointSlices] leader election stopped without leading: %s", id)
+				return
+			}
+			klog.Infof("[Listener EndpointSlices] leader election lost: %s", id)
+			onStop()
+			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
+			exit()
+		},
+		OnNewLeader: func(identity string) {
+			klog.Infof("[Listener EndpointSlices] leader changed to %s", identity)
+			if strings.Contains(identity, id) || !started.Load() {
+				return
+			}
+			onStop()
+		},
+	}
+}
+
+// listenerStopFunc returns the function that stops the listeners. started reports
+// whether this replica started leading; if it did not, the function does nothing,
+// because the closed stop channels and the stopped pool would break the listeners if the
+// replica takes over later (leaderCallbacks already only calls it after leading; this
+// is a safeguard). Otherwise it stops the informers before the pool, so that they do not
+// submit to a stopped pool. It may be called several times.
 func listenerStopFunc(started *atomic.Bool, listener *LoadBalancerServiceListener,
 	secListener *SecurityGroupListener) func() {
 	return func() {
@@ -1233,7 +1276,7 @@ func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, s
 	return fresh, true
 }
 
-func leaderElection(id string, restConfig *rest.Config, recorder record.EventRecorder, onSuccess func(context.Context), onStop func()) {
+func leaderElection(id string, restConfig *rest.Config, recorder record.EventRecorder, callbacks leaderelection.LeaderCallbacks) {
 	leaseName := "endpoint-slice-listener"
 	leaseDuration := 60 * time.Second
 	renewDeadline := 50 * time.Second
@@ -1257,23 +1300,7 @@ func leaderElection(id string, restConfig *rest.Config, recorder record.EventRec
 		LeaseDuration: leaseDuration,
 		RenewDeadline: renewDeadline,
 		RetryPeriod:   retryPeriod,
-		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(ctx context.Context) {
-				klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", id)
-				onSuccess(ctx)
-			},
-			OnStoppedLeading: func() {
-				klog.Infof("[Listener EndpointSlices] leader election lost: %s", id)
-				onStop()
-			},
-			OnNewLeader: func(identity string) {
-				klog.Infof("[Listener EndpointSlices] leader chenged to %s", identity)
-				if strings.Contains(identity, id) {
-					return
-				}
-				onStop()
-			},
-		},
-		Name: leaseName,
+		Callbacks:     callbacks,
+		Name:          leaseName,
 	})
 }
