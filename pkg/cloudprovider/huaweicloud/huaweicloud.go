@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/scheme"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	discoveryclient "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
@@ -617,59 +619,82 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 	e.goroutinePool.Start()
 
 	for {
-		endpointsList, err := e.kubeClient.Endpoints(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
-
+		discoveryClient, err := discoveryclient.NewForConfig(e.restConfig)
 		if err != nil {
-			klog.Errorf("failed to query a list of Endpoints, try again later, error: %s", err)
+			klog.Errorf("failed to create discovery client, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
 			continue
 		}
 
-		endpointsInformer := cache.NewSharedIndexInformer(
+		endpointSliceList, err := discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
+
+		if err != nil {
+			klog.Errorf("failed to query a list of EndpointSlices, try again later, error: %s", err)
+			time.Sleep(5 * time.Second)
+			continue
+		}
+
+		endpointSliceInformer := cache.NewSharedIndexInformer(
 			&cache.ListWatch{
-				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointsList.ResourceVersion
+						options.ResourceVersion = endpointSliceList.ResourceVersion
 					}
-					return e.kubeClient.Endpoints(metav1.NamespaceAll).List(context.TODO(), options)
+					return discoveryClient.EndpointSlices(metav1.NamespaceAll).List(ctx, options)
 				},
-				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointsList.ResourceVersion
+						options.ResourceVersion = endpointSliceList.ResourceVersion
 					}
-					return e.kubeClient.Endpoints(metav1.NamespaceAll).Watch(context.TODO(), options)
+					return discoveryClient.EndpointSlices(metav1.NamespaceAll).Watch(ctx, options)
 				},
 			},
-			&v1.Endpoints{},
+			&discoveryv1.EndpointSlice{},
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
 
-		_, err = endpointsInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		// Unlike the deprecated Endpoints object (exactly one per Service), a Service can be
+		// backed by several EndpointSlices, so every slice add/update event dispatches the
+		// owning Service again. The dispatcher/goroutinePool do not dedupe per Service, so a
+		// Service with multiple slices may be reconciled more than once concurrently. This is
+		// kept simple on purpose: the handlers are idempotent reconcilers (Ensure*/Update*).
+		// The legacy kube-scheduler / kube-controller-manager / cloud-controller-manager name
+		// filter is not needed: their Endpoints map to ClusterIP Services, which the
+		// dispatcher already rejects via the Service type / LoadBalancerClass checks.
+		_, err = endpointSliceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
-				newEndpoint := obj.(*v1.Endpoints)
-				if newEndpoint.Name == "kube-scheduler" || newEndpoint.Name == "kube-controller-manager" ||
-					newEndpoint.Name == "cloud-controller-manager" {
+				newEndpointSlice, ok := obj.(*discoveryv1.EndpointSlice)
+				if !ok {
+					klog.Errorf("detected that an endpoint slice has been added, but the type conversion failed: %#v", obj)
 					return
 				}
-				klog.V(6).Infof("New Endpoints added, namespace: %s, name: %s", newEndpoint.Namespace, newEndpoint.Name)
+				name, ok := serviceNameFromSlice(newEndpointSlice)
+				if !ok {
+					return
+				}
+				klog.V(6).Infof("New EndpointSlice added, namespace: %s, name: %s, service: %s", newEndpointSlice.Namespace, newEndpointSlice.Name, name)
 
 				e.goroutinePool.Submit(func() {
-					klog.V(6).Infof("process endpoints: %s / %s", newEndpoint.Namespace, newEndpoint.Name)
-					e.dispatcher(newEndpoint.Namespace, newEndpoint.Name, endpointAdded, handle)
+					klog.V(6).Infof("process endpoint slices: %s / %s", newEndpointSlice.Namespace, name)
+					e.dispatcher(newEndpointSlice.Namespace, name, endpointAdded, handle)
 				})
 			},
 			UpdateFunc: func(oldObj, newObj interface{}) {
-				newEndpoint := newObj.(*v1.Endpoints)
-				if newEndpoint.Name == "kube-scheduler" || newEndpoint.Name == "kube-controller-manager" ||
-					newEndpoint.Name == "cloud-controller-manager" {
+				newEndpointSlice, ok := newObj.(*discoveryv1.EndpointSlice)
+				if !ok {
+					klog.Errorf("detected that an endpoint slice has been updated, but the type conversion failed: %#v", newObj)
 					return
 				}
-				klog.V(6).Infof("Endpoint update, namespace: %s, name: %s", newEndpoint.Namespace, newEndpoint.Name)
+				name, ok := serviceNameFromSlice(newEndpointSlice)
+				if !ok {
+					return
+				}
+				klog.V(6).Infof("EndpointSlice update, namespace: %s, name: %s, service: %s", newEndpointSlice.Namespace, newEndpointSlice.Name, name)
 
 				e.goroutinePool.Submit(func() {
-					klog.V(6).Infof("process endpoints: %s / %s", newEndpoint.Namespace, newEndpoint.Name)
-					e.dispatcher(newEndpoint.Namespace, newEndpoint.Name, endpointUpdate, handle)
+					klog.V(6).Infof("process endpoint slices: %s / %s", newEndpointSlice.Namespace, name)
+					e.dispatcher(newEndpointSlice.Namespace, name, endpointUpdate, handle)
 				})
 			},
 			DeleteFunc: func(obj interface{}) {},
@@ -679,19 +704,19 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			time.Sleep(5 * time.Second)
 			continue
 		}
-		go endpointsInformer.Run(e.stopChannel)
+		go endpointSliceInformer.Run(e.stopChannel)
 
 		serviceInformer := cache.NewSharedIndexInformer(
 			&cache.ListWatch{
 				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointsList.ResourceVersion
+						options.ResourceVersion = endpointSliceList.ResourceVersion
 					}
 					return e.kubeClient.Services(metav1.NamespaceAll).List(ctx, options)
 				},
 				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointsList.ResourceVersion
+						options.ResourceVersion = endpointSliceList.ResourceVersion
 					}
 					return e.kubeClient.Services(metav1.NamespaceAll).Watch(ctx, options)
 				},
@@ -766,6 +791,20 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 		return
 	}
 	handle(svc, false)
+}
+
+// serviceNameFromSlice returns the name of the Service an EndpointSlice belongs to,
+// taken from the kubernetes.io/service-name label. It reports false for slices
+// without that label.
+func serviceNameFromSlice(slice *discoveryv1.EndpointSlice) (string, bool) {
+	if slice.Labels == nil {
+		return "", false
+	}
+	name, ok := slice.Labels[discoveryv1.LabelServiceName]
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 // nolint: revive
