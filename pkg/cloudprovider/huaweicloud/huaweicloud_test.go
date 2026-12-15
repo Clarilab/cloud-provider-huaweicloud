@@ -1,11 +1,172 @@
 package huaweicloud
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	gocache "github.com/patrickmn/go-cache"
+	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
+
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 )
+
+// newTestServiceListener returns a LoadBalancerServiceListener whose kube client answers
+// Service GETs in-process: getService receives the requested Service name and returns the
+// Service, or nil for a 404. The returned counter counts the Service GETs.
+func newTestServiceListener(t *testing.T, getService func(name string) *v1.Service) (*LoadBalancerServiceListener, *atomic.Int32) {
+	t.Helper()
+	gets := &atomic.Int32{}
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		gets.Add(1)
+		name := path.Base(r.URL.Path)
+		var body interface{}
+		status := http.StatusOK
+		if svc := getService(name); svc != nil {
+			svc = svc.DeepCopy()
+			svc.APIVersion, svc.Kind = "v1", "Service"
+			body = svc
+		} else {
+			st := apierrors.NewNotFound(v1.Resource("services"), name).ErrStatus
+			st.APIVersion, st.Kind = "v1", "Status"
+			body = st
+			status = http.StatusNotFound
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		rec.WriteHeader(status)
+		if err := json.NewEncoder(rec).Encode(body); err != nil {
+			return nil, err
+		}
+		return rec.Result(), nil
+	})
+
+	kubeClient, err := corev1.NewForConfig(&rest.Config{
+		Host:      "https://kube-apiserver.example.invalid",
+		Transport: rt,
+	})
+	if err != nil {
+		t.Fatalf("failed to create kube client: %v", err)
+	}
+	return &LoadBalancerServiceListener{
+		Basic:               Basic{loadbalancerOpts: &config.LoadBalancerOptions{}},
+		kubeClient:          kubeClient,
+		invalidServiceCache: gocache.New(5*time.Minute, 10*time.Minute),
+	}, gets
+}
+
+// newTestLBService returns a synthetic LoadBalancer Service.
+func newTestLBService(namespace, name string) *v1.Service {
+	return &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+	}
+}
+
+func TestDispatcherSkipsServicesBeingDeleted(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	deleting := newTestLBService(namespace, name)
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+
+	tests := []struct {
+		name       string
+		svc        *v1.Service
+		wantHandle int
+	}{
+		{name: "active service is reconciled", svc: newTestLBService(namespace, name), wantHandle: 1},
+		{name: "service being deleted is skipped", svc: deleting, wantHandle: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, gets := newTestServiceListener(t, func(string) *v1.Service { return tt.svc })
+			handled := 0
+			e.dispatcher(namespace, name, endpointUpdate, func(svc *v1.Service, isDelete bool) {
+				handled++
+				if isDelete {
+					t.Errorf("handle() called with isDelete = true for %s/%s", svc.Namespace, svc.Name)
+				}
+			})
+			if gets.Load() != 1 {
+				t.Errorf("service GETs = %d, want 1", gets.Load())
+			}
+			if handled != tt.wantHandle {
+				t.Errorf("handle() calls = %d, want %d", handled, tt.wantHandle)
+			}
+		})
+	}
+}
+
+func TestDispatcherNotFoundCache(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	tests := []struct {
+		eType     string
+		wantCache bool
+	}{
+		{eType: endpointAdded, wantCache: true},
+		{eType: endpointUpdate, wantCache: true},
+		{eType: endpointDeleted, wantCache: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.eType, func(t *testing.T) {
+			var svc atomic.Pointer[v1.Service]
+			e, gets := newTestServiceListener(t, func(string) *v1.Service { return svc.Load() })
+			handled := 0
+			handle := func(*v1.Service, bool) { handled++ }
+
+			e.dispatcher(namespace, name, tt.eType, handle)
+			if _, cached := e.invalidServiceCache.Get(namespace + "/" + name); cached != tt.wantCache {
+				t.Fatalf("not-found cached = %v, want %v", cached, tt.wantCache)
+			}
+
+			// The Service is recreated with the same name.
+			svc.Store(newTestLBService(namespace, name))
+			e.dispatcher(namespace, name, tt.eType, handle)
+			wantGets, wantHandled := int32(2), 1
+			if tt.wantCache {
+				wantGets, wantHandled = 1, 0
+			}
+			if gets.Load() != wantGets || handled != wantHandled {
+				t.Fatalf("service GETs, handle() calls = %d, %d; want %d, %d",
+					gets.Load(), handled, wantGets, wantHandled)
+			}
+		})
+	}
+}
+
+func TestForgetInvalidService(t *testing.T) {
+	e, _ := newTestServiceListener(t, func(string) *v1.Service { return nil })
+	const key, otherKey = "example-ns/example-svc", "example-ns/other-svc"
+	e.invalidServiceCache.Set(key, "not found", time.Minute)
+	e.invalidServiceCache.Set(otherKey, "not found", time.Minute)
+
+	e.forgetInvalidService(cache.DeletedFinalStateUnknown{Key: key})
+	e.forgetInvalidService(nil)
+	e.forgetInvalidService((*v1.Service)(nil))
+	if _, ok := e.invalidServiceCache.Get(key); !ok {
+		t.Fatal("non-Service objects evicted the cache entry")
+	}
+
+	e.forgetInvalidService(newTestLBService("example-ns", "example-svc"))
+	if _, ok := e.invalidServiceCache.Get(key); ok {
+		t.Error("cache entry of the added/updated Service was not evicted")
+	}
+	if _, ok := e.invalidServiceCache.Get(otherKey); !ok {
+		t.Error("cache entry of another Service was evicted")
+	}
+}
 
 func TestServiceNameFromSlice(t *testing.T) {
 	tests := []struct {
@@ -74,6 +235,498 @@ func TestServiceNameFromSlice(t *testing.T) {
 			got, ok := serviceNameFromSlice(tt.slice)
 			if got != tt.want || ok != tt.wantOK {
 				t.Errorf("serviceNameFromSlice() = %q, %v; want %q, %v", got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestServiceKeyFromSliceObj(t *testing.T) {
+	labeledSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "example-svc-abcde",
+			Namespace: "example-ns",
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: "example-svc",
+			},
+		},
+	}
+	unlabeledSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "example-custom-slice",
+			Namespace: "example-ns",
+		},
+	}
+	otherObj := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "example-svc", Namespace: "example-ns"},
+	}
+
+	tests := []struct {
+		name          string
+		obj           interface{}
+		wantNamespace string
+		wantName      string
+		wantOK        bool
+	}{
+		{
+			name:          "endpoint slice",
+			obj:           labeledSlice,
+			wantNamespace: "example-ns",
+			wantName:      "example-svc",
+			wantOK:        true,
+		},
+		{
+			name: "tombstone wrapping an endpoint slice",
+			obj: cache.DeletedFinalStateUnknown{
+				Key: "example-ns/example-svc-abcde",
+				Obj: labeledSlice,
+			},
+			wantNamespace: "example-ns",
+			wantName:      "example-svc",
+			wantOK:        true,
+		},
+		{
+			name: "tombstone wrapping a non-slice object",
+			obj: cache.DeletedFinalStateUnknown{
+				Key: "example-ns/example-svc",
+				Obj: otherObj,
+			},
+		},
+		{
+			name: "tombstone wrapping nil",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc-abcde"},
+		},
+		{
+			name: "unrelated type",
+			obj:  otherObj,
+		},
+		{
+			name: "nil object",
+			obj:  nil,
+		},
+		{
+			name: "typed nil endpoint slice",
+			obj:  (*discoveryv1.EndpointSlice)(nil),
+		},
+		{
+			name: "endpoint slice without service-name label",
+			obj:  unlabeledSlice,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			namespace, name, ok := serviceKeyFromSliceObj(tt.obj)
+			if namespace != tt.wantNamespace || name != tt.wantName || ok != tt.wantOK {
+				t.Errorf("serviceKeyFromSliceObj() = %q, %q, %v; want %q, %q, %v",
+					namespace, name, ok, tt.wantNamespace, tt.wantName, tt.wantOK)
+			}
+		})
+	}
+}
+
+// jobQueue is a fake pool submit function that only queues jobs, so that tests can run
+// them deterministically.
+type jobQueue struct {
+	jobs []common.JobHandle
+}
+
+func (q *jobQueue) submit(job common.JobHandle) { q.jobs = append(q.jobs, job) }
+
+// runNext runs and removes the oldest queued job.
+func (q *jobQueue) runNext(t *testing.T) {
+	t.Helper()
+	if len(q.jobs) == 0 {
+		t.Fatal("no queued job")
+	}
+	job := q.jobs[0]
+	q.jobs = q.jobs[1:]
+	job()
+}
+
+func TestMergeSliceEventTypes(t *testing.T) {
+	tests := []struct {
+		cur, next, want string
+	}{
+		{cur: "", next: endpointAdded, want: endpointAdded},
+		{cur: "", next: endpointUpdate, want: endpointUpdate},
+		{cur: "", next: endpointDeleted, want: endpointDeleted},
+		{cur: endpointAdded, next: endpointUpdate, want: endpointUpdate},
+		{cur: endpointUpdate, next: endpointAdded, want: endpointAdded},
+		{cur: endpointUpdate, next: endpointDeleted, want: endpointDeleted},
+		{cur: endpointDeleted, next: endpointUpdate, want: endpointDeleted},
+		{cur: endpointDeleted, next: endpointAdded, want: endpointDeleted},
+	}
+	for _, tt := range tests {
+		if got := mergeSliceEventTypes(tt.cur, tt.next); got != tt.want {
+			t.Errorf("mergeSliceEventTypes(%q, %q) = %q, want %q", tt.cur, tt.next, got, tt.want)
+		}
+	}
+}
+
+func TestSliceReconcileQueueCoalesces(t *testing.T) {
+	var q sliceReconcileQueue
+	var jobs jobQueue
+	const key, otherKey = "example-ns/example-svc", "example-ns/other-svc"
+
+	var runs []string
+	var duringRun []bool
+	var fn func(string)
+	fn = func(eType string) {
+		runs = append(runs, eType)
+		if len(runs) == 1 {
+			// Events while the job runs are merged into exactly one more run.
+			duringRun = append(duringRun,
+				q.schedule(key, endpointUpdate, jobs.submit, fn),
+				q.schedule(key, endpointAdded, jobs.submit, fn))
+		}
+	}
+
+	if !q.schedule(key, endpointUpdate, jobs.submit, fn) {
+		t.Fatal("first schedule() = false, want true")
+	}
+	// Events while the job is queued are merged into its first run.
+	if q.schedule(key, endpointDeleted, jobs.submit, fn) || q.schedule(key, endpointUpdate, jobs.submit, fn) {
+		t.Fatal("schedule() while queued = true, want false")
+	}
+	if !q.schedule(otherKey, endpointUpdate, jobs.submit, func(string) {}) {
+		t.Fatal("schedule() for a different key = false, want true")
+	}
+	if len(jobs.jobs) != 2 {
+		t.Fatalf("queued jobs = %d, want 2", len(jobs.jobs))
+	}
+
+	jobs.runNext(t)
+	if want := []string{endpointDeleted, endpointAdded}; len(runs) != 2 || runs[0] != want[0] || runs[1] != want[1] {
+		t.Fatalf("runs = %v, want %v", runs, want)
+	}
+	if len(duringRun) != 2 || duringRun[0] || duringRun[1] {
+		t.Fatalf("schedule() results while running = %v, want [false false]", duringRun)
+	}
+	if len(jobs.jobs) != 1 {
+		t.Fatalf("queued jobs = %d, want 1 (only the other key)", len(jobs.jobs))
+	}
+	// The key is released once its job has nothing left to do.
+	if !q.schedule(key, endpointUpdate, jobs.submit, fn) {
+		t.Fatal("schedule() after the job finished = false, want true")
+	}
+}
+
+func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
+	var q sliceReconcileQueue
+	const key = "example-ns/example-svc"
+	expectPanic := func(what string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: panic was swallowed", what)
+			}
+		}()
+		f()
+	}
+
+	expectPanic("submit", func() {
+		q.schedule(key, endpointUpdate, func(common.JobHandle) { panic("example submit failure") }, func(string) {})
+	})
+
+	var jobs jobQueue
+	if !q.schedule(key, endpointUpdate, jobs.submit, func(string) { panic("example reconcile failure") }) {
+		t.Fatal("key not released after submit panicked")
+	}
+	expectPanic("fn", func() { jobs.runNext(t) })
+
+	if !q.schedule(key, endpointUpdate, jobs.submit, func(string) {}) {
+		t.Fatal("key not released after fn panicked")
+	}
+}
+
+// startTestPool starts a real common.ExecutePool and stops it when the test ends. The
+// returned submit function counts the submitted jobs and signals on done after each job
+// (including all its runs) returned.
+func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle), submitted *atomic.Int32, done chan struct{}) {
+	t.Helper()
+	pool := common.NewExecutePool(workers)
+	pool.Start()
+	t.Cleanup(pool.Stop)
+
+	submitted = &atomic.Int32{}
+	done = make(chan struct{}, 1024)
+	submit = func(job common.JobHandle) {
+		submitted.Add(1)
+		pool.Submit(func() {
+			job()
+			done <- struct{}{}
+		})
+	}
+	return submit, submitted, done
+}
+
+// waitFor fails the test if ch does not deliver within a generous bound.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestSliceReconcileQueueExecutePool(t *testing.T) {
+	const key, otherKey = "example-ns/example-svc", "example-ns/other-svc"
+	const events = 10
+
+	t.Run("events while queued run once", func(t *testing.T) {
+		submit, submitted, done := startTestPool(t, 1)
+		var q sliceReconcileQueue
+
+		// Occupy the only worker so that all events arrive while the job is queued.
+		blockerStarted, releaseBlocker := make(chan struct{}), make(chan struct{})
+		submit(func() {
+			close(blockerStarted)
+			<-releaseBlocker
+		})
+		waitFor(t, blockerStarted, "blocker start")
+
+		var runs atomic.Int32
+		for i := 0; i < events; i++ {
+			if got := q.schedule(key, endpointUpdate, submit, func(string) { runs.Add(1) }); got != (i == 0) {
+				t.Fatalf("schedule() #%d = %v, want %v", i, got, i == 0)
+			}
+		}
+		close(releaseBlocker)
+		waitFor(t, done, "blocker")
+		waitFor(t, done, "reconcile job")
+
+		if runs.Load() != 1 || submitted.Load() != 2 {
+			t.Fatalf("runs, submitted jobs = %d, %d; want 1, 2", runs.Load(), submitted.Load())
+		}
+	})
+
+	t.Run("events on an idle pool", func(t *testing.T) {
+		submit, submitted, done := startTestPool(t, 2)
+		var q sliceReconcileQueue
+
+		// Events can race the start of the job, but the job cannot finish before all of
+		// them are scheduled, so they cause at most one more run.
+		release := make(chan struct{})
+		var runs atomic.Int32
+		fn := func(string) {
+			runs.Add(1)
+			<-release
+		}
+		for i := 0; i < events; i++ {
+			q.schedule(key, endpointUpdate, submit, fn)
+		}
+		close(release)
+		waitFor(t, done, "reconcile job")
+
+		if r := runs.Load(); r < 1 || r > 2 || submitted.Load() != 1 {
+			t.Fatalf("runs, submitted jobs = %d, %d; want 1 or 2, 1", r, submitted.Load())
+		}
+	})
+
+	t.Run("events while running cause exactly one more run", func(t *testing.T) {
+		submit, submitted, done := startTestPool(t, 2)
+		var q sliceReconcileQueue
+
+		started, release := make(chan struct{}), make(chan struct{})
+		var mu sync.Mutex
+		var runs []string
+		fn := func(eType string) {
+			mu.Lock()
+			runs = append(runs, eType)
+			first := len(runs) == 1
+			mu.Unlock()
+			if first {
+				close(started)
+				<-release
+			}
+		}
+
+		if !q.schedule(key, endpointUpdate, submit, fn) {
+			t.Fatal("first schedule() = false, want true")
+		}
+		waitFor(t, started, "first run")
+		for i := 0; i < events; i++ {
+			eType := endpointUpdate
+			if i == events/2 {
+				eType = endpointDeleted
+			}
+			if q.schedule(key, eType, submit, fn) {
+				t.Fatalf("schedule() #%d while running = true, want false", i)
+			}
+		}
+		close(release)
+		waitFor(t, done, "reconcile job")
+
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{endpointUpdate, endpointDeleted}; len(runs) != 2 || runs[0] != want[0] || runs[1] != want[1] {
+			t.Fatalf("runs = %v, want %v", runs, want)
+		}
+		if submitted.Load() != 1 {
+			t.Fatalf("submitted jobs = %d, want 1", submitted.Load())
+		}
+	})
+
+	t.Run("different keys run in parallel", func(t *testing.T) {
+		submit, _, done := startTestPool(t, 2)
+		var q sliceReconcileQueue
+
+		release := make(chan struct{})
+		started := map[string]chan struct{}{key: make(chan struct{}), otherKey: make(chan struct{})}
+		for k, ch := range started {
+			q.schedule(k, endpointUpdate, submit, func(string) {
+				close(ch)
+				<-release
+			})
+		}
+		// Both runs block until released, so both starting proves they run in parallel.
+		waitFor(t, started[key], "run of "+key)
+		waitFor(t, started[otherKey], "run of "+otherKey)
+		close(release)
+		waitFor(t, done, "first job")
+		waitFor(t, done, "second job")
+	})
+
+	t.Run("concurrent events are neither run concurrently nor lost", func(t *testing.T) {
+		submit, submitted, done := startTestPool(t, 4)
+		var q sliceReconcileQueue
+		keys := []string{key, otherKey}
+
+		type keyState struct {
+			version  atomic.Int32 // bumped before every event
+			inFlight atomic.Int32
+			lastSeen atomic.Int32 // version seen by the latest run
+		}
+		states := map[string]*keyState{key: {}, otherKey: {}}
+		fns := map[string]func(string){}
+		for _, k := range keys {
+			st := states[k]
+			fns[k] = func(string) {
+				if st.inFlight.Add(1) != 1 {
+					t.Errorf("concurrent runs for one key")
+				}
+				st.lastSeen.Store(st.version.Load())
+				st.inFlight.Add(-1)
+			}
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 50; i++ {
+					k := keys[i%len(keys)]
+					states[k].version.Add(1)
+					q.schedule(k, endpointUpdate, submit, fns[k])
+				}
+			}()
+		}
+		wg.Wait()
+		for i := int32(0); i < submitted.Load(); i++ {
+			waitFor(t, done, "reconcile jobs")
+		}
+
+		for _, k := range keys {
+			if v, seen := states[k].version.Load(), states[k].lastSeen.Load(); seen != v {
+				t.Errorf("%s: last run saw version %d, want %d (event lost)", k, seen, v)
+			}
+		}
+	})
+}
+
+func TestSliceEventHandlers(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "example-svc-abcde",
+			Namespace: namespace,
+			Labels:    map[string]string{discoveryv1.LabelServiceName: name},
+		},
+	}
+	tombstone := cache.DeletedFinalStateUnknown{Key: namespace + "/example-svc-abcde", Obj: slice}
+
+	tests := []struct {
+		name        string
+		exists      bool
+		events      func(h cache.ResourceEventHandlerFuncs)
+		wantJobs    int
+		wantCached  bool
+		wantHandled int
+	}{
+		{
+			name:     "slice delete after its service is not negative-cached",
+			events:   func(h cache.ResourceEventHandlerFuncs) { h.DeleteFunc(slice) },
+			wantJobs: 1,
+		},
+		{
+			name:     "tombstone delete dispatches the owning service",
+			events:   func(h cache.ResourceEventHandlerFuncs) { h.DeleteFunc(tombstone) },
+			wantJobs: 1,
+		},
+		{
+			name:       "slice update after its service is negative-cached",
+			events:     func(h cache.ResourceEventHandlerFuncs) { h.UpdateFunc(slice, slice) },
+			wantJobs:   1,
+			wantCached: true,
+		},
+		{
+			name: "update coalesced with a delete is not negative-cached",
+			events: func(h cache.ResourceEventHandlerFuncs) {
+				h.UpdateFunc(slice, slice)
+				h.DeleteFunc(slice)
+				h.AddFunc(slice)
+			},
+			wantJobs: 1,
+		},
+		{
+			name:   "duplicate events reconcile once",
+			exists: true,
+			events: func(h cache.ResourceEventHandlerFuncs) {
+				h.AddFunc(slice)
+				h.UpdateFunc(slice, slice)
+				h.DeleteFunc(tombstone)
+			},
+			wantJobs:    1,
+			wantHandled: 1,
+		},
+		{
+			name:   "non-slice objects are ignored",
+			exists: true,
+			events: func(h cache.ResourceEventHandlerFuncs) {
+				h.AddFunc(newTestLBService(namespace, name))
+				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: namespace + "/" + name})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, gets := newTestServiceListener(t, func(string) *v1.Service {
+				if tt.exists {
+					return newTestLBService(namespace, name)
+				}
+				return nil
+			})
+			var jobs jobQueue
+			e.submitSliceReconcile = jobs.submit
+			handled := 0
+			tt.events(e.sliceEventHandlers(func(*v1.Service, bool) { handled++ }))
+
+			if len(jobs.jobs) != tt.wantJobs {
+				t.Fatalf("queued jobs = %d, want %d", len(jobs.jobs), tt.wantJobs)
+			}
+			for len(jobs.jobs) > 0 {
+				jobs.runNext(t)
+			}
+			if gets.Load() != int32(tt.wantJobs) {
+				t.Errorf("service GETs = %d, want %d", gets.Load(), tt.wantJobs)
+			}
+			if _, cached := e.invalidServiceCache.Get(namespace + "/" + name); cached != tt.wantCached {
+				t.Errorf("not-found cached = %v, want %v", cached, tt.wantCached)
+			}
+			if handled != tt.wantHandled {
+				t.Errorf("handle() calls = %d, want %d", handled, tt.wantHandled)
 			}
 		})
 	}

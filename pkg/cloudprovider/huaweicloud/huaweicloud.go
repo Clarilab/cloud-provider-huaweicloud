@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	ecsmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2/model"
@@ -110,6 +111,10 @@ const (
 
 	endpointAdded  = "endpointAdded"
 	endpointUpdate = "endpointUpdate"
+	// endpointDeleted behaves like endpointUpdate, except that the dispatcher does not
+	// negative-cache a Service it cannot find: slices are usually deleted right after
+	// their Service, which may be recreated with the same name at any time.
+	endpointDeleted = "endpointDeleted"
 
 	kubeSystemNamespace = "kube-system"
 )
@@ -606,6 +611,107 @@ type LoadBalancerServiceListener struct {
 	goroutinePool       *common.ExecutePool
 	serviceCache        map[string]*v1.Service
 	invalidServiceCache *gocache.Cache
+	// sliceReconciles coalesces EndpointSlice-triggered reconciles per Service.
+	sliceReconciles sliceReconcileQueue
+	// submitSliceReconcile submits slice-triggered reconcile jobs. nil means
+	// goroutinePool.Submit; tests replace it.
+	submitSliceReconcile func(common.JobHandle)
+}
+
+// sliceReconcileQueue coalesces EndpointSlice-triggered reconciles per Service key: at
+// most one job per key is queued or running at any time. Events arriving while the job
+// is queued are handled by its next run, events arriving while it runs make it run
+// exactly once more, so no event is lost as long as each run reads fresh state. The
+// zero value is ready to use.
+type sliceReconcileQueue struct {
+	mu   sync.Mutex
+	keys map[string]*sliceReconcileState
+}
+
+// sliceReconcileState is the state of a key with a queued or running job.
+type sliceReconcileState struct {
+	// pending reports whether events arrived that the next run has to handle.
+	pending bool
+	// eType is the merged event type of the pending events, see mergeSliceEventTypes.
+	eType string
+}
+
+// mergeSliceEventTypes returns the event type a run handling events of types cur and
+// next is dispatched with. cur is empty if no event is pending yet. endpointDeleted wins
+// so that a run never negative-caches a Service that may have just been deleted;
+// otherwise the latest type is used, which does not matter for the outcome because
+// dispatcher's extra endpointAdded check is already covered by isSupportedSvc.
+func mergeSliceEventTypes(cur, next string) string {
+	if cur == endpointDeleted || next == endpointDeleted {
+		return endpointDeleted
+	}
+	return next
+}
+
+// schedule records an event of type eType for key. If key has no queued or running job,
+// it submits one and returns true; otherwise the event is merged into the job's next run
+// and it returns false. The job calls fn with the merged event type until no events are
+// pending; the fn passed with merged events is not used, so all events of a key must pass
+// an equivalent fn. If submit or fn panics, key is released so that later events
+// schedule a new job, and the panic propagates.
+func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.JobHandle), fn func(eType string)) bool {
+	q.mu.Lock()
+	if st, ok := q.keys[key]; ok {
+		st.eType = mergeSliceEventTypes(st.eType, eType)
+		st.pending = true
+		q.mu.Unlock()
+		return false
+	}
+	if q.keys == nil {
+		q.keys = make(map[string]*sliceReconcileState)
+	}
+	st := &sliceReconcileState{pending: true, eType: eType}
+	q.keys[key] = st
+	q.mu.Unlock()
+
+	// submit may block while the pool queue is full, so it is called without the lock.
+	submitted := false
+	defer func() {
+		if !submitted {
+			q.release(key, st)
+		}
+	}()
+	submit(func() { q.run(key, st, fn) })
+	submitted = true
+	return true
+}
+
+// run calls fn until no events are pending for key, then releases key.
+func (q *sliceReconcileQueue) run(key string, st *sliceReconcileState, fn func(eType string)) {
+	finished := false
+	defer func() {
+		if !finished {
+			q.release(key, st)
+		}
+	}()
+	for {
+		q.mu.Lock()
+		if !st.pending {
+			delete(q.keys, key)
+			q.mu.Unlock()
+			finished = true
+			return
+		}
+		eType := st.eType
+		st.pending, st.eType = false, ""
+		q.mu.Unlock()
+
+		fn(eType)
+	}
+}
+
+// release removes key if it still belongs to st.
+func (q *sliceReconcileQueue) release(key string, st *sliceReconcileState) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.keys[key] == st {
+		delete(q.keys, key)
+	}
 }
 
 func (e *LoadBalancerServiceListener) stopListenerSlice() {
@@ -654,51 +760,7 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
 
-		// Unlike the deprecated Endpoints object (exactly one per Service), a Service can be
-		// backed by several EndpointSlices, so every slice add/update event dispatches the
-		// owning Service again. The dispatcher/goroutinePool do not dedupe per Service, so a
-		// Service with multiple slices may be reconciled more than once concurrently. This is
-		// kept simple on purpose: the handlers are idempotent reconcilers (Ensure*/Update*).
-		// The legacy kube-scheduler / kube-controller-manager / cloud-controller-manager name
-		// filter is not needed: their Endpoints map to ClusterIP Services, which the
-		// dispatcher already rejects via the Service type / LoadBalancerClass checks.
-		_, err = endpointSliceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {
-				newEndpointSlice, ok := obj.(*discoveryv1.EndpointSlice)
-				if !ok {
-					klog.Errorf("detected that an endpoint slice has been added, but the type conversion failed: %#v", obj)
-					return
-				}
-				name, ok := serviceNameFromSlice(newEndpointSlice)
-				if !ok {
-					return
-				}
-				klog.V(6).Infof("New EndpointSlice added, namespace: %s, name: %s, service: %s", newEndpointSlice.Namespace, newEndpointSlice.Name, name)
-
-				e.goroutinePool.Submit(func() {
-					klog.V(6).Infof("process endpoint slices: %s / %s", newEndpointSlice.Namespace, name)
-					e.dispatcher(newEndpointSlice.Namespace, name, endpointAdded, handle)
-				})
-			},
-			UpdateFunc: func(oldObj, newObj interface{}) {
-				newEndpointSlice, ok := newObj.(*discoveryv1.EndpointSlice)
-				if !ok {
-					klog.Errorf("detected that an endpoint slice has been updated, but the type conversion failed: %#v", newObj)
-					return
-				}
-				name, ok := serviceNameFromSlice(newEndpointSlice)
-				if !ok {
-					return
-				}
-				klog.V(6).Infof("EndpointSlice update, namespace: %s, name: %s, service: %s", newEndpointSlice.Namespace, newEndpointSlice.Name, name)
-
-				e.goroutinePool.Submit(func() {
-					klog.V(6).Infof("process endpoint slices: %s / %s", newEndpointSlice.Namespace, name)
-					e.dispatcher(newEndpointSlice.Namespace, name, endpointUpdate, handle)
-				})
-			},
-			DeleteFunc: func(obj interface{}) {},
-		}, 5*time.Second)
+		_, err = endpointSliceInformer.AddEventHandlerWithResyncPeriod(e.sliceEventHandlers(handle), 5*time.Second)
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -726,8 +788,11 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
 		_, err = serviceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {},
+			AddFunc: func(obj interface{}) {
+				e.forgetInvalidService(obj)
+			},
 			UpdateFunc: func(oldObj, newObj interface{}) {
+				e.forgetInvalidService(newObj)
 				svs, _ := newObj.(*v1.Service)
 				if svs.Spec.LoadBalancerClass == nil || !e.isSupportedSvc(svs) {
 					return
@@ -765,6 +830,16 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 	klog.Infof("EndpointListener started")
 }
 
+// forgetInvalidService evicts the Service in obj from the not-found cache, so that slice
+// events of a Service recreated with the name of a recently deleted one are not dropped.
+func (e *LoadBalancerServiceListener) forgetInvalidService(obj interface{}) {
+	svc, ok := obj.(*v1.Service)
+	if !ok || svc == nil {
+		return
+	}
+	e.invalidServiceCache.Delete(svc.Namespace + "/" + svc.Name)
+}
+
 func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, handle func(*v1.Service, bool)) {
 	key := fmt.Sprintf("%s/%s", namespace, name)
 	if v, ok := e.invalidServiceCache.Get(key); ok {
@@ -775,13 +850,19 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 	svc, err := e.kubeClient.Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
 		klog.Errorf("failed to query service, error: %s", err)
-		if strings.Contains(err.Error(), "not found") {
+		if eType != endpointDeleted && strings.Contains(err.Error(), "not found") {
 			e.invalidServiceCache.Set(key, err.Error(), 10*time.Minute)
 		}
 		return
 	}
 
 	if svc.Spec.Type != v1.ServiceTypeLoadBalancer || !e.isSupportedSvc(svc) {
+		return
+	}
+
+	// handle skips Services that are being deleted as well; returning here saves the work.
+	if svc.DeletionTimestamp != nil {
+		klog.V(4).Infof("Service %s/%s is being deleted, skipping EndpointSlice reconcile", namespace, name)
 		return
 	}
 
@@ -805,6 +886,82 @@ func serviceNameFromSlice(slice *discoveryv1.EndpointSlice) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// serviceKeyFromSliceObj returns the namespace and name of the Service owning the
+// EndpointSlice carried by an informer event object. It unwraps
+// cache.DeletedFinalStateUnknown tombstones and reports false for objects that are
+// not EndpointSlices or slices without the kubernetes.io/service-name label.
+func serviceKeyFromSliceObj(obj interface{}) (namespace, name string, ok bool) {
+	if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
+		obj = tombstone.Obj
+	}
+	slice, isSlice := obj.(*discoveryv1.EndpointSlice)
+	if !isSlice || slice == nil {
+		return "", "", false
+	}
+	name, ok = serviceNameFromSlice(slice)
+	if !ok {
+		return "", "", false
+	}
+	return slice.Namespace, name, true
+}
+
+// sliceEventHandlers returns the EndpointSlice informer event handlers.
+//
+// Unlike the deprecated Endpoints object (exactly one per Service), a Service can be
+// backed by several EndpointSlices, so every slice add/update/delete event dispatches
+// the owning Service. Slice events are coalesced per Service by sliceReconcileQueue:
+// at most one reconcile per Service is queued or running, and events arriving while it
+// runs cause exactly one more run. Reconciles of the same Service are additionally
+// serialized by the per-service lock in Ensure*/Update*LoadBalancer, e.g. against the
+// Services informer handlers.
+// A slice can be deleted while other slices of the same Service remain (e.g. on
+// scale-down), so deletions dispatch the owning Service as well; there is no periodic
+// resync that would otherwise remove the stale backends.
+// The legacy kube-scheduler / kube-controller-manager / cloud-controller-manager name
+// filter is not needed: their Endpoints map to ClusterIP Services, which the dispatcher
+// already rejects via the Service type / LoadBalancerClass checks.
+func (e *LoadBalancerServiceListener) sliceEventHandlers(handle func(*v1.Service, bool)) cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			e.dispatchSliceEvent(obj, endpointAdded, handle)
+		},
+		UpdateFunc: func(_, newObj interface{}) {
+			e.dispatchSliceEvent(newObj, endpointUpdate, handle)
+		},
+		DeleteFunc: func(obj interface{}) {
+			// Usually the Service still exists while (some of) its slices go away, so this
+			// is an update of the Service's backends, not a Service deletion. When the
+			// Service itself was deleted, the 404 must not be negative-cached, see
+			// endpointDeleted.
+			e.dispatchSliceEvent(obj, endpointDeleted, handle)
+		},
+	}
+}
+
+// dispatchSliceEvent schedules a reconcile of the Service owning the EndpointSlice in
+// obj, coalesced with other slice events of that Service (see sliceReconcileQueue and
+// mergeSliceEventTypes). Each run re-reads the Service in dispatcher.
+func (e *LoadBalancerServiceListener) dispatchSliceEvent(obj interface{}, eType string, handle func(*v1.Service, bool)) {
+	namespace, name, ok := serviceKeyFromSliceObj(obj)
+	if !ok {
+		klog.V(4).Infof("ignoring %s event for %T: not an EndpointSlice with a %s label",
+			eType, obj, discoveryv1.LabelServiceName)
+		return
+	}
+
+	submit := e.submitSliceReconcile
+	if submit == nil {
+		submit = e.goroutinePool.Submit
+	}
+	key := namespace + "/" + name
+	scheduled := e.sliceReconciles.schedule(key, eType, submit, func(runType string) {
+		klog.V(6).Infof("process endpoint slices: %s / %s (%s)", namespace, name, runType)
+		e.dispatcher(namespace, name, runType, handle)
+	})
+	klog.V(6).Infof("EndpointSlice event %s for service %s, new reconcile job: %v (false: merged into the queued or running one)",
+		eType, key, scheduled)
 }
 
 // nolint: revive
@@ -851,6 +1008,17 @@ func (h *CloudProvider) listenerDeploy() error {
 					eventMsg := fmt.Sprintf("failed to clean listener for service: %s/%s, error: %s", service.Namespace, service.Name, err)
 					h.sendEvent("DeleteLoadBalancer", eventMsg, service)
 				}
+				return
+			}
+
+			// With foreground deletion the Service still exists (with a DeletionTimestamp)
+			// while its EndpointSlices are deleted. Updating it now could fall back to
+			// EnsureLoadBalancer below and recreate a load balancer that is being or has
+			// already been removed. The Services informer DeleteFunc cleans up once the
+			// Service object is gone.
+			if service.DeletionTimestamp != nil {
+				klog.V(4).Infof("Service %s/%s is being deleted, skipping load balancer update",
+					service.Namespace, service.Name)
 				return
 			}
 
