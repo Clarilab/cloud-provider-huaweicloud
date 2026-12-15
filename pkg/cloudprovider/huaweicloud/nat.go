@@ -497,7 +497,7 @@ func (nat *NATCloud) ensureDeleteDNATRule(natProvider *NATClient, dnatRule *DNAT
 		return err
 	}
 
-	return wait.Poll(100*time.Millisecond, 5*time.Second, func() (bool, error) {
+	return wait.PollUntilContextTimeout(context.TODO(), 100*time.Millisecond, 5*time.Second, false, func(ctx context.Context) (bool, error) {
 		return !nat.checkDNATRuleById(natProvider, dnatRule.Id), nil
 	})
 }
