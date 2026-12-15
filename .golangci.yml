@@ -85,23 +85,11 @@ linters:
       - linters:
           - staticcheck
         text: "QF1003:"
-      # Deprecations surfaced by the Kubernetes 1.37 / huaweicloud SDK upgrade.
-      # Migrating them changes behaviour and is tracked as follow-up work.
-      - linters:
-          - staticcheck
-        text: "SA1019: k8s.io/utils/pointer is deprecated"
-      - linters:
-          - staticcheck
-        text: "SA1019: \\(k8s.io/client-go/tools/cache.ListWatch\\).(List|Watch)Func is deprecated"
-      - linters:
-          - staticcheck
-        text: "SA1019: k8s.io/api/core/v1.Endpoints is deprecated"
+      # Remaining huaweicloud SDK deprecations without a documented drop-in
+      # replacement (see TODO(k8s-1.37) in pkg/cloudprovider/huaweicloud/wrapper/ecs.go).
       - linters:
           - staticcheck
         text: "SA1019: \\(\\*github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2.EcsClient\\).Nova(List|Associate|Disassociate)\\w*SecurityGroup\\w* is deprecated"
-      - linters:
-          - staticcheck
-        text: "SA1019: \\(\\*github.com/huaweicloud/huaweicloud-sdk-go-v3/core(/auth)?.\\w+\\).(Build|PreInvoke) is deprecated"
     paths:
       - pkg/cloudprovider/huaweicloud/elb.go
       - pkg/cloudprovider/huaweicloud/elb_connection.go
