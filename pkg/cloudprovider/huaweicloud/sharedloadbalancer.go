@@ -434,31 +434,12 @@ func (l *SharedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.Loadbalan
 		existsMember[fmt.Sprintf("%s:%d", m.Address, m.ProtocolPort)] = true
 	}
 
-	nodeNameMapping := make(map[string]*v1.Node)
-	for _, node := range nodes {
-		nodeNameMapping[node.Name] = node
-	}
-
 	podList, err := l.listPodsBySelector(context.TODO(), service.Namespace, service.Spec.Selector)
 	if err != nil {
 		return err
 	}
-	for _, pod := range podList.Items {
-		if !IsPodActive(pod) {
-			klog.Errorf("Pod %s/%s is not activated skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		if pod.Status.HostIP == "" {
-			klog.Errorf("Pod %s/%s is not scheduled, skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		node, ok := nodeNameMapping[pod.Spec.NodeName]
-		if !ok {
-			return fmt.Errorf("could not find the node where the Pod resides, Pod: %s/%s",
-				pod.Namespace, pod.Spec.NodeName)
-		}
+	for _, candidate := range memberPods(service, podList.Items, nodes) {
+		pod, node := candidate.pod, candidate.node
 
 		// address, err := getNodeAddress(node)
 		address, portNum, err := l.getMemberIP(service, node, pod, svcPort)
@@ -962,6 +943,50 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 		}
 	}
 	return nil
+}
+
+// memberPod is a pod that may back a load balancer member, with the node it runs on.
+type memberPod struct {
+	pod  v1.Pod
+	node *v1.Node
+}
+
+// memberPods returns the pods of service that may back load balancer members: active,
+// scheduled pods running on one of nodes. Pods on other nodes are skipped: nodes is the
+// set of nodes that may receive load balancer traffic, which the core service controller
+// filters (not being deleted, not labelled node.kubernetes.io/exclude-from-external-load-balancers,
+// not tainted ToBeDeletedByClusterAutoscaler; the listener applies the same filter, see
+// loadBalancerNodes). This holds for node-IP members (NodePort on the pod's host) and for
+// pod-IP members alike, as both send the traffic to that host. Skipping, instead of
+// failing the whole sync, lets the members of excluded or removed nodes be deleted.
+func memberPods(service *v1.Service, pods []v1.Pod, nodes []*v1.Node) []memberPod {
+	nodeByName := make(map[string]*v1.Node, len(nodes))
+	for _, node := range nodes {
+		nodeByName[node.Name] = node
+	}
+
+	result := make([]memberPod, 0, len(pods))
+	for _, pod := range pods {
+		if !IsPodActive(pod) {
+			klog.Errorf("Pod %s/%s is not activated skipping adding to ELB", pod.Namespace, pod.Name)
+			continue
+		}
+
+		if pod.Status.HostIP == "" {
+			klog.Errorf("Pod %s/%s is not scheduled, skipping adding to ELB", pod.Namespace, pod.Name)
+			continue
+		}
+
+		node, ok := nodeByName[pod.Spec.NodeName]
+		if !ok {
+			klog.V(2).Infof("Pod %s/%s of service %s/%s runs on node %q, which may not receive load balancer "+
+				"traffic (excluded, being deleted or unknown), skipping adding to ELB",
+				pod.Namespace, pod.Name, service.Namespace, service.Name, pod.Spec.NodeName)
+			continue
+		}
+		result = append(result, memberPod{pod: pod, node: node})
+	}
+	return result
 }
 
 // healthCheckNode returns the node that UpdateLoadBalancer passes to ensureHealthCheck,

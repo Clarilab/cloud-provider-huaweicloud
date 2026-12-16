@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/cloud-provider"
+	servicecontroller "k8s.io/cloud-provider/controllers/service"
 	"k8s.io/cloud-provider/options"
 	servicehelper "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/klog/v2"
@@ -1250,11 +1252,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 			fmt.Sprintf("failed to list nodes, load balancer not updated: %s", err), service)
 		return
 	}
-	nodes := make([]*v1.Node, 0, len(nodeList.Items))
-	for _, n := range nodeList.Items {
-		node := n
-		nodes = append(nodes, &node)
-	}
+	nodes := loadBalancerNodes(nodeList.Items)
 
 	lb.sendEvent("UpdateLoadBalancer", "Service or EndpointSlices changed, start updating", service)
 
@@ -1285,6 +1283,50 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	klog.Errorf("failed to update the load balancer backends, service: %s/%s, error: %s",
 		service.Namespace, service.Name, err)
+}
+
+// loadBalancerNodes returns the nodes that may receive load balancer traffic, using the
+// same filter as the core service controller passes to Ensure/UpdateLoadBalancer
+// (stableNodeSetPredicates in
+// vendor/k8s.io/cloud-provider/controllers/service/controller.go): nodes that are not
+// being deleted, not labelled node.kubernetes.io/exclude-from-external-load-balancers
+// (unless the label value parses as false) and not tainted
+// ToBeDeletedByClusterAutoscaler. NotReady nodes are kept, as there. Without the same
+// filter, the listener would re-add members that the service controller's node sync
+// removed.
+func loadBalancerNodes(nodes []v1.Node) []*v1.Node {
+	result := make([]*v1.Node, 0, len(nodes))
+	for i := range nodes {
+		node := &nodes[i]
+		if !node.DeletionTimestamp.IsZero() || isNodeExcludedFromLoadBalancers(node) || hasToBeDeletedTaint(node) {
+			klog.V(4).Infof("node %s may not receive load balancer traffic, not using it as a backend", node.Name)
+			continue
+		}
+		result = append(result, node)
+	}
+	return result
+}
+
+// isNodeExcludedFromLoadBalancers mirrors nodeIncludedPredicate of the core service
+// controller: a node with the exclusion label is excluded unless the label value parses
+// as false.
+func isNodeExcludedFromLoadBalancers(node *v1.Node) bool {
+	value, ok := node.Labels[v1.LabelNodeExcludeBalancers]
+	if !ok {
+		return false
+	}
+	exclude, err := strconv.ParseBool(value)
+	return err != nil || exclude
+}
+
+// hasToBeDeletedTaint mirrors nodeUnTaintedPredicate of the core service controller.
+func hasToBeDeletedTaint(node *v1.Node) bool {
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == servicecontroller.ToBeDeletedTaint {
+			return true
+		}
+	}
+	return false
 }
 
 // serviceForRecreate re-reads service before its missing load balancer is recreated,

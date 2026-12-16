@@ -603,3 +603,136 @@ func TestHealthCheckNode(t *testing.T) {
 		})
 	}
 }
+
+// newTestNode returns a synthetic node.
+func newTestNode(name string, modify func(*v1.Node)) v1.Node {
+	node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if modify != nil {
+		modify(&node)
+	}
+	return node
+}
+
+// newTestPod returns a synthetic ready pod on node with an address from 192.0.2.0/24.
+func newTestPod(name, node string, modify func(*v1.Pod)) v1.Pod {
+	pod := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec:       v1.PodSpec{NodeName: node},
+		Status: v1.PodStatus{
+			Phase:      v1.PodRunning,
+			HostIP:     "192.0.2.1",
+			PodIP:      "192.0.2.100",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	if modify != nil {
+		modify(&pod)
+	}
+	return pod
+}
+
+func TestMemberPods(t *testing.T) {
+	svc := newTestLBService(testNamespace, testName)
+	node1 := newTestNode("example-node-1", nil)
+	node2 := newTestNode("example-node-2", nil)
+	nodes := []*v1.Node{&node1, &node2}
+
+	pods := []v1.Pod{
+		newTestPod("example-pod-on-node-1", "example-node-1", nil),
+		newTestPod("example-pod-on-node-2", "example-node-2", nil),
+		// Runs on a node the service controller does not pass, e.g. excluded from load
+		// balancers or being deleted: skipped instead of failing the sync.
+		newTestPod("example-pod-on-excluded-node", "example-node-excluded", nil),
+		newTestPod("example-pod-not-ready", "example-node-1", func(p *v1.Pod) {
+			p.Status.Conditions[0].Status = v1.ConditionFalse
+		}),
+		newTestPod("example-pod-unscheduled", "", func(p *v1.Pod) { p.Status.HostIP = "" }),
+	}
+
+	tests := []struct {
+		name  string
+		nodes []*v1.Node
+		want  []string
+	}{
+		{name: "all nodes", nodes: nodes, want: []string{"example-pod-on-node-1@example-node-1", "example-pod-on-node-2@example-node-2"}},
+		{name: "partial node list", nodes: nodes[1:], want: []string{"example-pod-on-node-2@example-node-2"}},
+		{name: "no nodes", nodes: nil, want: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := []string{}
+			for _, m := range memberPods(svc, pods, tt.nodes) {
+				if m.node.Name != m.pod.Spec.NodeName {
+					t.Errorf("pod %s paired with node %s, want %s", m.pod.Name, m.node.Name, m.pod.Spec.NodeName)
+				}
+				got = append(got, m.pod.Name+"@"+m.node.Name)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("memberPods() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadBalancerNodes(t *testing.T) {
+	now := metav1.Now()
+	nodes := []v1.Node{
+		newTestNode("example-node-ready", nil),
+		newTestNode("example-node-not-ready", func(n *v1.Node) {
+			n.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionFalse}}
+		}),
+		newTestNode("example-node-label-false", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "false"}
+		}),
+		newTestNode("example-node-excluded", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "true"}
+		}),
+		newTestNode("example-node-excluded-empty-value", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: ""}
+		}),
+		newTestNode("example-node-to-be-deleted", func(n *v1.Node) {
+			n.Spec.Taints = []v1.Taint{{Key: "ToBeDeletedByClusterAutoscaler", Effect: v1.TaintEffectNoSchedule}}
+		}),
+		newTestNode("example-node-deleting", func(n *v1.Node) { n.DeletionTimestamp = &now }),
+	}
+
+	got := []string{}
+	for _, n := range loadBalancerNodes(nodes) {
+		got = append(got, n.Name)
+	}
+	// Same result as the core service controller's stableNodeSetPredicates: NotReady
+	// nodes stay, a label value that parses as false does not exclude.
+	want := []string{"example-node-ready", "example-node-not-ready", "example-node-label-false"}
+	if !slices.Equal(got, want) {
+		t.Errorf("loadBalancerNodes() = %q, want %q", got, want)
+	}
+}
+
+func TestReconcileUsesLoadBalancerNodes(t *testing.T) {
+	kubeClient := newTestKubeClient(t, func(r *http.Request) (int, interface{}) {
+		if req := r.Method + " " + r.URL.Path; req != testNodesReq {
+			t.Errorf("unexpected request %s", req)
+		}
+		return http.StatusOK, &v1.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items: []v1.Node{
+				newTestNode("example-node-1", nil),
+				newTestNode("example-node-excluded", func(n *v1.Node) {
+					n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "true"}
+				}),
+			},
+		}
+	})
+	lb := &fakeLoadBalancerReconciler{}
+
+	reconcileServiceLoadBalancer(context.Background(), lb, kubeClient, "example-cluster",
+		newTestReconcileService(testUID, "1", false), false)
+
+	got := []string{}
+	for _, n := range lb.nodes {
+		got = append(got, n.Name)
+	}
+	if !slices.Equal(got, []string{"example-node-1"}) {
+		t.Errorf("UpdateLoadBalancer() nodes = %q, want [example-node-1]", got)
+	}
+}

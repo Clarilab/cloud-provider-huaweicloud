@@ -544,32 +544,13 @@ func (d *DedicatedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.LoadBa
 		existsMember[fmt.Sprintf("%s:%d", m.Address, m.ProtocolPort)] = true
 	}
 
-	nodeNameMapping := make(map[string]*v1.Node)
-	for _, node := range nodes {
-		nodeNameMapping[node.Name] = node
-	}
-
 	podList, err := d.listPodsBySelector(context.TODO(), service.Namespace, service.Spec.Selector)
 	if err != nil {
 		return err
 	}
 	klog.Infof("LoadBalancer Service: %s/%s, Pod list: %v", service.Namespace, service.Name, len(podList.Items))
-	for _, pod := range podList.Items {
-		if !IsPodActive(pod) {
-			klog.Errorf("Pod %s/%s is not activated skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		if pod.Status.HostIP == "" {
-			klog.Errorf("Pod %s/%s is not scheduled, skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		node, ok := nodeNameMapping[pod.Spec.NodeName]
-		if !ok {
-			return fmt.Errorf("could not find the node where the Pod resides, Pod: %s/%s",
-				pod.Namespace, pod.Spec.NodeName)
-		}
+	for _, candidate := range memberPods(service, podList.Items, nodes) {
+		pod, node := candidate.pod, candidate.node
 
 		address, portNum, err := d.getMemberIP(service, node, pod, svcPort)
 		if err != nil {
