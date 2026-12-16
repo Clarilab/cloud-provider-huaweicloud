@@ -1044,8 +1044,13 @@ func TestListenerStopFunc(t *testing.T) {
 }
 
 func TestLeaderCallbacks(t *testing.T) {
-	const id = "example-host"
-	const ownIdentity, otherIdentity = id + "_00000000-0000-4000-8000-000000000001", "other-host_00000000-0000-4000-8000-000000000002"
+	const (
+		ownIdentity   = "example-host_00000000-0000-4000-8000-000000000001"
+		otherIdentity = "other-host_00000000-0000-4000-8000-000000000002"
+		// Foreign identities that contain our hostname or our whole identity.
+		hostPrefixIdentity  = "example-host0_00000000-0000-4000-8000-000000000003"
+		containsOwnIdentity = "other-" + ownIdentity
+	)
 	newCallbacks := func() (*atomic.Bool, func() []string, leaderelection.LeaderCallbacks) {
 		var mu sync.Mutex
 		calls := []string{}
@@ -1062,7 +1067,7 @@ func TestLeaderCallbacks(t *testing.T) {
 			return slices.Clone(calls)
 		}
 		var started atomic.Bool
-		cb := leaderCallbacks(id, &started, func(context.Context) { record("start")() }, record("stop"), record("exit"))
+		cb := leaderCallbacks(ownIdentity, &started, func(context.Context) { record("start")() }, record("stop"), record("exit"))
 		return &started, get, cb
 	}
 
@@ -1093,9 +1098,38 @@ func TestLeaderCallbacks(t *testing.T) {
 			started: true,
 		},
 		{
+			name: "leader sees a leader whose identity starts with its hostname: stop",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(hostPrefixIdentity)
+			},
+			want:    []string{"start", "stop"},
+			started: true,
+		},
+		{
+			name: "leader sees a leader whose identity contains its identity: stop",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(containsOwnIdentity)
+			},
+			want:    []string{"start", "stop"},
+			started: true,
+		},
+		{
+			name: "leader sees itself: no stop",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(ownIdentity)
+			},
+			want:    []string{"start"},
+			started: true,
+		},
+		{
 			name: "standby sees a new leader: no stop, no exit",
 			events: func(cb leaderelection.LeaderCallbacks) {
 				cb.OnNewLeader(otherIdentity)
+				cb.OnNewLeader(hostPrefixIdentity)
+				cb.OnNewLeader(containsOwnIdentity)
 				cb.OnNewLeader(ownIdentity)
 			},
 			want: []string{},

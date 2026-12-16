@@ -1078,16 +1078,19 @@ func (h *CloudProvider) listenerDeploy() error {
 	if err != nil {
 		return fmt.Errorf("failed to elect leader in listener EndpointSlice : %s", err)
 	}
+	// The lock identity of this replica; the same string is compared with the leader
+	// identity reported by OnNewLeader.
+	identity := fmt.Sprintf("%s_%s", id, string(uuid.NewUUID()))
 
 	var started atomic.Bool
-	callbacks := leaderCallbacks(id, &started, func(_ context.Context) {
+	callbacks := leaderCallbacks(identity, &started, func(_ context.Context) {
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
 			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
 	}, listenerStopFunc(&started, &listener, secListener), exitOnLeaderLoss)
-	go leaderElection(id, h.restConfig, h.eventRecorder, callbacks)
+	go leaderElection(identity, h.restConfig, h.eventRecorder, callbacks)
 
 	return nil
 }
@@ -1096,9 +1099,9 @@ func (h *CloudProvider) listenerDeploy() error {
 // kube-controller-manager does. Tests must not call it.
 var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
 
-// leaderCallbacks returns the leader election callbacks of the listeners. id is the
-// hostname, which prefixes this replica's identity; started is set when this replica
-// starts leading, before onSuccess is called.
+// leaderCallbacks returns the leader election callbacks of the listeners. identity is
+// this replica's lock identity (as passed to leaderElection); started is set when this
+// replica starts leading, before onSuccess is called.
 //
 // leaderelection.RunOrDie runs once: it acquires the lease (blocking until then, as the
 // context is never cancelled), renews it and, once renewing fails, calls OnStoppedLeading
@@ -1108,27 +1111,29 @@ var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
 // only logged. OnNewLeader with another identity stops the listeners of a replica that
 // led (OnStoppedLeading follows); on a standby replica it does nothing, so that the
 // replica can still take over.
-func leaderCallbacks(id string, started *atomic.Bool, onSuccess func(context.Context),
+func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(context.Context),
 	onStop, exit func()) leaderelection.LeaderCallbacks {
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(ctx context.Context) {
-			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", id)
+			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", identity)
 			started.Store(true)
 			onSuccess(ctx)
 		},
 		OnStoppedLeading: func() {
 			if !started.Load() {
-				klog.Infof("[Listener EndpointSlices] leader election stopped without leading: %s", id)
+				klog.Infof("[Listener EndpointSlices] leader election stopped without leading: %s", identity)
 				return
 			}
-			klog.Infof("[Listener EndpointSlices] leader election lost: %s", id)
+			klog.Infof("[Listener EndpointSlices] leader election lost: %s", identity)
 			onStop()
 			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
 			exit()
 		},
-		OnNewLeader: func(identity string) {
-			klog.Infof("[Listener EndpointSlices] leader changed to %s", identity)
-			if strings.Contains(identity, id) || !started.Load() {
+		OnNewLeader: func(leader string) {
+			klog.Infof("[Listener EndpointSlices] leader changed to %s", leader)
+			// Compare the full identity: the hostname alone is also a substring of other
+			// replicas' identities (e.g. "ccm-1" of "ccm-10_<uuid>").
+			if leader == identity || !started.Load() {
 				return
 			}
 			onStop()
@@ -1283,7 +1288,10 @@ func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, s
 	return fresh, true
 }
 
-func leaderElection(id string, restConfig *rest.Config, recorder record.EventRecorder, callbacks leaderelection.LeaderCallbacks) {
+// leaderElection runs the endpoint-slice-listener election with the lock identity
+// identity.
+func leaderElection(identity string, restConfig *rest.Config, recorder record.EventRecorder,
+	callbacks leaderelection.LeaderCallbacks) {
 	leaseName := "endpoint-slice-listener"
 	leaseDuration := 60 * time.Second
 	renewDeadline := 50 * time.Second
@@ -1293,7 +1301,7 @@ func leaderElection(id string, restConfig *rest.Config, recorder record.EventRec
 		kubeSystemNamespace,
 		leaseName,
 		resourcelock.ResourceLockConfig{
-			Identity:      fmt.Sprintf("%s_%s", id, string(uuid.NewUUID())),
+			Identity:      identity,
 			EventRecorder: recorder,
 		},
 		restConfig,
