@@ -1105,27 +1105,42 @@ var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
 //
 // leaderelection.RunOrDie runs once: it acquires the lease (blocking until then, as the
 // context is never cancelled), renews it and, once renewing fails, calls OnStoppedLeading
-// and returns; it never contends again. A replica that lost the lease therefore stops the
-// listeners with onStop and then calls exit, so that the pod restarts and contends again.
-// OnStoppedLeading without having led only happens if the acquire was cancelled; it is
-// only logged. OnNewLeader with another identity stops the listeners of a replica that
-// led (OnStoppedLeading follows); on a standby replica it does nothing, so that the
-// replica can still take over.
+// and returns; it never contends again. OnStoppedLeading therefore always means that this
+// replica held the lease and lost it: it stops the listeners with onStop if they were
+// started and then always calls exit, so that the pod restarts and contends again.
+// client-go calls OnStartedLeading in a goroutine, so in theory the lease can be lost
+// before that goroutine runs; once OnStoppedLeading ran, OnStartedLeading does not start
+// the listeners anymore. OnNewLeader with another identity stops the listeners of a
+// replica that led (OnStoppedLeading follows); on a standby replica it does nothing, so
+// that the replica can still take over.
 func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(context.Context),
 	onStop, exit func()) leaderelection.LeaderCallbacks {
+	// mu makes "not stopped yet -> started" in OnStartedLeading atomic with respect to
+	// OnStoppedLeading, so that a start is either seen (and stopped) by OnStoppedLeading
+	// or does not happen.
+	var mu sync.Mutex
+	stopped := false
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(ctx context.Context) {
-			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", identity)
+			mu.Lock()
+			if stopped {
+				mu.Unlock()
+				klog.Warningf("[Listener EndpointSlices] leader lease already lost, not starting the listeners: %s", identity)
+				return
+			}
 			started.Store(true)
+			mu.Unlock()
+			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", identity)
 			onSuccess(ctx)
 		},
 		OnStoppedLeading: func() {
-			if !started.Load() {
-				klog.Infof("[Listener EndpointSlices] leader election stopped without leading: %s", identity)
-				return
-			}
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
 			klog.Infof("[Listener EndpointSlices] leader election lost: %s", identity)
-			onStop()
+			if started.Load() {
+				onStop()
+			}
 			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
 			exit()
 		},

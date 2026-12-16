@@ -1135,9 +1135,21 @@ func TestLeaderCallbacks(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name:   "stopped without leading: no stop, no exit",
+			// OnStoppedLeading always means the lease was held and lost.
+			name:   "stopped without started listeners: no stop, exit",
 			events: func(cb leaderelection.LeaderCallbacks) { cb.OnStoppedLeading() },
-			want:   []string{},
+			want:   []string{"exit"},
+		},
+		{
+			// client-go runs OnStartedLeading in a goroutine, which may run after the
+			// lease was already lost.
+			name: "OnStartedLeading after OnStoppedLeading: exit, listeners not started",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStoppedLeading()
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+			},
+			want: []string{"exit"},
 		},
 	}
 	for _, tt := range tests {
@@ -1152,4 +1164,24 @@ func TestLeaderCallbacks(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("concurrent OnStartedLeading and OnStoppedLeading", func(t *testing.T) {
+		// Whichever runs first: exit is always called, and listeners that were started
+		// are also stopped.
+		for i := 0; i < 100; i++ {
+			started, calls, cb := newCallbacks()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); cb.OnStartedLeading(context.Background()) }()
+			go func() { defer wg.Done(); cb.OnStoppedLeading() }()
+			wg.Wait()
+			got := calls()
+			if !slices.Contains(got, "exit") {
+				t.Fatalf("iteration %d: calls = %q, want exit", i, got)
+			}
+			if slices.Contains(got, "start") != slices.Contains(got, "stop") || slices.Contains(got, "start") != started.Load() {
+				t.Fatalf("iteration %d: calls = %q, started = %v; started listeners must be stopped", i, got, started.Load())
+			}
+		}
+	})
 }
