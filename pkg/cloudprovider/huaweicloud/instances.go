@@ -117,12 +117,17 @@ func (i *Instances) InstanceType(_ context.Context, name types.NodeName) (string
 	return getInstanceFlavor(instance)
 }
 
+// getInstanceFlavor returns the flavor name of instance, or its flavor ID if the name is
+// empty.
 func getInstanceFlavor(instance *ecsmodel.ServerDetail) (string, error) {
+	if instance.Flavor == nil {
+		return "", fmt.Errorf("flavor name/id not found")
+	}
 	if len(instance.Flavor.Name) > 0 {
 		return instance.Flavor.Name, nil
 	}
 	if len(instance.Flavor.Id) > 0 {
-		return instance.Flavor.Name, nil
+		return instance.Flavor.Id, nil
 	}
 
 	return "", fmt.Errorf("flavor name/id not found")
@@ -232,27 +237,13 @@ func (i *Instances) InstanceShutdown(ctx context.Context, node *v1.Node) (bool, 
 // translated into specific fields in the Node object on registration.
 func (i *Instances) InstanceMetadata(_ context.Context, node *v1.Node) (*cloudprovider.InstanceMetadata, error) {
 	klog.Infof("InstanceMetadata is called with node %s", node.Name)
-	providerID := node.Spec.ProviderID
-	var instance *ecsmodel.ServerDetail
-
-	if providerID != "" {
-		inst, err := i.GetInstanceByProviderId(providerID)
-		if err == nil {
-			instance = inst
-		}
-		if err != nil {
-			klog.Warningf("failed to get instance detail by provider id error: %s", err)
-		}
-	}
-	if instance == nil {
-		inst, err := i.ecsClient.GetByNodeName(node.Name)
-		if err != nil {
-			return nil, err
-		}
-		instance = inst
+	instance, err := instanceForNode(node, i.cloudConfig.AuthOpts.NodeLookupMode,
+		i.GetInstanceByProviderId, i.ecsClient.GetByNodeName)
+	if err != nil {
+		return nil, err
 	}
 
-	providerID = fmt.Sprintf("%s:///%s", ProviderName, instance.Id)
+	providerID := fmt.Sprintf("%s:///%s", ProviderName, instance.Id)
 	instanceFlavor, err := getInstanceFlavor(instance)
 	if err != nil {
 		return nil, err
@@ -275,6 +266,28 @@ func (i *Instances) InstanceMetadata(_ context.Context, node *v1.Node) (*cloudpr
 		InstanceType:  instanceFlavor,
 		NodeAddresses: addresses,
 	}, nil
+}
+
+// instanceForNode returns the instance of node for InstanceMetadata. It looks the
+// instance up by node.Spec.ProviderID; on an error it falls back to the node name,
+// except in the "providerID-only" node lookup mode, where the error is returned as in
+// InstanceExists: there an instance that is not found (or DELETED) by its provider ID
+// must not resolve to another VM via the node name or a reused private IP.
+func instanceForNode(node *v1.Node, lookupMode string,
+	byProviderID, byNodeName func(string) (*ecsmodel.ServerDetail, error)) (*ecsmodel.ServerDetail, error) {
+	if node.Spec.ProviderID != "" {
+		instance, err := byProviderID(node.Spec.ProviderID)
+		if err == nil {
+			return instance, nil
+		}
+		if lookupMode == getNodeByProviderIDOnly {
+			klog.Warningf("failed to get instance of node %s by provider ID %s, not falling back to the node name "+
+				"(node-lookup-mode %s): %s", node.Name, node.Spec.ProviderID, getNodeByProviderIDOnly, err)
+			return nil, err
+		}
+		klog.Warningf("failed to get instance detail by provider id error: %s", err)
+	}
+	return byNodeName(node.Name)
 }
 
 func parseInstanceID(providerID string) (string, error) {
