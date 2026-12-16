@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper"
@@ -113,6 +114,10 @@ func (f *fakeLoadBalancerReconciler) sendEvent(reason, _ string, _ *v1.Service) 
 	f.calls = append(f.calls, "sendEvent "+reason)
 }
 
+func (f *fakeLoadBalancerReconciler) sendWarningEvent(reason, _ string, _ *v1.Service) {
+	f.calls = append(f.calls, "sendWarningEvent "+reason)
+}
+
 func (f *fakeLoadBalancerReconciler) updateService(service *v1.Service, lbStatus *v1.LoadBalancerStatus) {
 	f.calls = append(f.calls, "updateService")
 	f.patched = service
@@ -164,7 +169,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 			service:   stale,
 			isDelete:  true,
 			deleteErr: errors.New("example delete failure"),
-			wantCalls: []string{"EnsureLoadBalancerDeleted", "sendEvent DeleteLoadBalancer"},
+			wantCalls: []string{"EnsureLoadBalancerDeleted", "sendWarningEvent DeleteLoadBalancer"},
 		},
 		{
 			name:      "other update error does not recreate",
@@ -204,7 +209,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 			name:      "node list error does not update",
 			service:   stale,
 			nodesErr:  apierrors.NewInternalError(errors.New("example internal error")),
-			wantCalls: []string{"sendEvent UpdateLoadBalancerFailed"},
+			wantCalls: []string{"sendWarningEvent UpdateLoadBalancerFailed"},
 		},
 	}
 
@@ -734,5 +739,29 @@ func TestReconcileUsesLoadBalancerNodes(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"example-node-1"}) {
 		t.Errorf("UpdateLoadBalancer() nodes = %q, want [example-node-1]", got)
+	}
+}
+
+func TestBasicEventTypes(t *testing.T) {
+	recorder := record.NewFakeRecorder(10)
+	b := Basic{eventRecorder: recorder}
+	svc := newTestLBService(testNamespace, testName)
+
+	b.sendEvent("UpdateLoadBalancer", "example progress", svc)
+	b.sendWarningEvent("UpdateLoadBalancerFailed", "example failure", svc)
+
+	want := []string{
+		v1.EventTypeNormal + " UpdateLoadBalancer example progress",
+		v1.EventTypeWarning + " UpdateLoadBalancerFailed example failure",
+	}
+	for _, w := range want {
+		select {
+		case got := <-recorder.Events:
+			if got != w {
+				t.Errorf("event = %q, want %q", got, w)
+			}
+		default:
+			t.Fatalf("missing event %q", w)
+		}
 	}
 }

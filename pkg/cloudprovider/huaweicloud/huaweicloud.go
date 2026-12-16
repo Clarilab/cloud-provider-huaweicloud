@@ -170,6 +170,11 @@ func (b Basic) sendEvent(reason, msg string, service *v1.Service) {
 	b.eventRecorder.Event(service, v1.EventTypeNormal, reason, msg)
 }
 
+// sendWarningEvent records a Warning event, for failures, on service.
+func (b Basic) sendWarningEvent(reason, msg string, service *v1.Service) {
+	b.eventRecorder.Event(service, v1.EventTypeWarning, reason, msg)
+}
+
 func (b Basic) getSubnetID(service *v1.Service, node *v1.Node) (string, error) {
 	subnetID := getStringFromSvsAnnotation(service, ElbSubnetID, b.cloudConfig.VpcOpts.SubnetID)
 	if subnetID != "" {
@@ -1200,6 +1205,7 @@ type loadBalancerReconciler interface {
 	UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error
 	EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error
 	sendEvent(reason, msg string, service *v1.Service)
+	sendWarningEvent(reason, msg string, service *v1.Service)
 	updateService(service *v1.Service, lbStatus *v1.LoadBalancerStatus)
 }
 
@@ -1225,7 +1231,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		if err != nil {
 			klog.Errorf("failed to delete loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
 			eventMsg := fmt.Sprintf("failed to clean listener for service: %s/%s, error: %s", service.Namespace, service.Name, err)
-			lb.sendEvent("DeleteLoadBalancer", eventMsg, service)
+			lb.sendWarningEvent("DeleteLoadBalancer", eventMsg, service)
 		}
 		return
 	}
@@ -1248,7 +1254,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		// skip this reconcile; the next Service or EndpointSlice event retries.
 		klog.Errorf("failed to query node list, not updating the load balancer of service %s/%s: %s",
 			service.Namespace, service.Name, err)
-		lb.sendEvent("UpdateLoadBalancerFailed",
+		lb.sendWarningEvent("UpdateLoadBalancerFailed",
 			fmt.Sprintf("failed to list nodes, load balancer not updated: %s", err), service)
 		return
 	}
