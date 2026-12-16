@@ -573,6 +573,7 @@ func TestUpdateLoadBalancerWithoutNodes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			svc := newTestLBService("example-ns", "example-svc")
 			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
+			svc.Spec.Selector = map[string]string{"app": "example"}
 			for _, nodes := range [][]*v1.Node{nil, {}} {
 				err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, nodes)
 				if err == nil || !strings.Contains(err.Error(), "failed to build credentials") {
@@ -762,6 +763,49 @@ func TestBasicEventTypes(t *testing.T) {
 			}
 		default:
 			t.Fatalf("missing event %q", w)
+		}
+	}
+}
+
+func TestUpdateLoadBalancerWithoutSelector(t *testing.T) {
+	// The providers have no cloud clients: the check must reject the Service before any
+	// cloud call (which would panic on the nil clients) and before the member sync.
+	basic := Basic{loadbalancerOpts: &config.LoadBalancerOptions{}}
+	providers := map[string]interface {
+		UpdateLoadBalancer(context.Context, string, *v1.Service, []*v1.Node) error
+	}{
+		"shared":    &SharedLoadBalancer{Basic: basic},
+		"dedicated": &DedicatedLoadBalancer{Basic: basic},
+	}
+	node := newTestNode("example-node-1", nil)
+	for name, provider := range providers {
+		t.Run(name, func(t *testing.T) {
+			svc := newTestLBService(testNamespace, testName)
+			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
+			wantErr := validateServiceSelector(svc)
+			if wantErr == nil {
+				t.Fatal("validateServiceSelector() accepted a Service without selector")
+			}
+
+			err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, []*v1.Node{&node})
+			if err == nil || err.Error() != wantErr.Error() {
+				t.Errorf("UpdateLoadBalancer() error = %v, want %v (as EnsureLoadBalancer)", err, wantErr)
+			}
+			if ensureErr := ensureLoadBalancerValidation(svc, []*v1.Node{&node}); ensureErr == nil || ensureErr.Error() != wantErr.Error() {
+				t.Errorf("ensureLoadBalancerValidation() error = %v, want %v", ensureErr, wantErr)
+			}
+		})
+	}
+}
+
+func TestListPodsBySelectorRejectsEmptySelector(t *testing.T) {
+	b := Basic{kubeClient: newTestKubeClient(t, func(r *http.Request) (int, interface{}) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		return http.StatusOK, &v1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}}
+	})}
+	for _, selector := range []map[string]string{nil, {}} {
+		if _, err := b.listPodsBySelector(context.Background(), testNamespace, selector); err == nil {
+			t.Errorf("listPodsBySelector(%#v) listed pods, want an error", selector)
 		}
 	}
 }

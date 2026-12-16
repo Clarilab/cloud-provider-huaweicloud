@@ -160,7 +160,13 @@ func serviceLockKey(service *v1.Service) string {
 	return fmt.Sprintf("%s/%s", service.Namespace, service.Name)
 }
 
+// listPodsBySelector lists the pods of namespace matching selectors. An empty selector is
+// rejected: it would match all pods of the namespace, which must never become load
+// balancer members.
 func (b Basic) listPodsBySelector(ctx context.Context, namespace string, selectors map[string]string) (*v1.PodList, error) {
+	if len(selectors) == 0 {
+		return nil, fmt.Errorf("refusing to list the pods of namespace %s with an empty selector", namespace)
+	}
 	labelSelector := labels.SelectorFromSet(selectors)
 	opts := metav1.ListOptions{LabelSelector: labelSelector.String()}
 	return b.kubeClient.Pods(namespace).List(ctx, opts)

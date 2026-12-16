@@ -131,11 +131,17 @@ func ensureLoadBalancerValidation(service *v1.Service, nodes []*v1.Node) error {
 	if len(ports) == 0 {
 		return fmt.Errorf("the loadbalancer service does not configure Spec.Ports")
 	}
+	return validateServiceSelector(service)
+}
+
+// validateServiceSelector returns an error for Services without a selector: their
+// members are derived from the pods matching the selector, custom endpoints are not
+// supported. EnsureLoadBalancer and UpdateLoadBalancer both reject such Services.
+func validateServiceSelector(service *v1.Service) error {
 	if len(service.Spec.Selector) == 0 {
 		return fmt.Errorf("the loadbalancer service does not provide Selector, " +
 			"services custom endpoints are not supported")
 	}
-
 	return nil
 }
 
@@ -900,6 +906,10 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 	klog.Infof("UpdateLoadBalancer: called with service %s/%s, node: %d", service.Namespace, service.Name, len(nodes))
 	if !l.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
+	}
+	// Same check as EnsureLoadBalancer, before any member is touched.
+	if err := validateServiceSelector(service); err != nil {
+		return err
 	}
 
 	// get exits or create a new ELB instance

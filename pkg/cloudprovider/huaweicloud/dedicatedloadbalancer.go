@@ -867,6 +867,10 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 	if !d.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
+	// Same check as EnsureLoadBalancer, before any member is touched.
+	if err := validateServiceSelector(service); err != nil {
+		return err
+	}
 
 	// get exits or create a new ELB instance
 	loadbalancer, err := d.getLoadBalancerInstance(ctx, clusterName, service)
