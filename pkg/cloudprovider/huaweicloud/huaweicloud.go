@@ -23,6 +23,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ecsmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2/model"
@@ -141,7 +142,20 @@ type Basic struct {
 	kubeClient    *corev1.CoreV1Client
 	eventRecorder record.EventRecorder
 
-	mutexLock *mutexkv.MutexKV
+	// mutexLock serializes the load balancer operations of a Service, see serviceLockKey.
+	mutexLock keyMutex
+}
+
+// keyMutex is the interface of mutexkv.MutexKV, so that tests can observe the locking.
+// The locks are not reentrant.
+type keyMutex interface {
+	Lock(key string)
+	Unlock(key string)
+}
+
+// serviceLockKey returns the mutexLock key of service.
+func serviceLockKey(service *v1.Service) string {
+	return fmt.Sprintf("%s/%s", service.Namespace, service.Name)
 }
 
 func (b Basic) listPodsBySelector(ctx context.Context, namespace string, selectors map[string]string) (*v1.PodList, error) {
@@ -426,10 +440,17 @@ func (h *CloudProvider) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	if !h.isSupportedSvc(service) {
 		return nil, cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
+	return h.ensureLoadBalancerLocked(ctx, clusterName, service, nodes)
+}
+
+// ensureLoadBalancerLocked is EnsureLoadBalancer for callers that already hold the
+// per-service lock of service.
+func (h *CloudProvider) ensureLoadBalancerLocked(ctx context.Context, clusterName string, service *v1.Service,
+	nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	lbVersion, err := getLoadBalancerVersion(service)
 	if err != nil {
 		return nil, err
@@ -443,11 +464,41 @@ func (h *CloudProvider) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	return provider.EnsureLoadBalancer(ctx, clusterName, service, nodes)
 }
 
+// recreateLoadBalancer recreates the missing load balancer of service for the listeners.
+// Under the per-service lock it re-reads the Service (see serviceForRecreate) and ensures
+// the load balancer of the fresh object, so that an EnsureLoadBalancerDeleted holding the
+// lock cannot delete the Service and its load balancer between the check and the
+// recreation. It returns the fresh Service and the load balancer status, or a nil Service
+// if the load balancer must not be recreated.
+func (h *CloudProvider) recreateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service,
+	nodes []*v1.Node) (*v1.Service, *v1.LoadBalancerStatus, error) {
+	key := serviceLockKey(service)
+	h.mutexLock.Lock(key)
+	defer h.mutexLock.Unlock(key)
+
+	fresh, ok := serviceForRecreate(ctx, h.kubeClient, service)
+	if !ok {
+		return nil, nil, nil
+	}
+	if !h.isSupportedSvc(fresh) {
+		klog.Infof("Service %s/%s is no longer handled by this controller, not recreating its load balancer",
+			service.Namespace, service.Name)
+		return nil, nil, nil
+	}
+
+	// The lock is not reentrant, so the locking EnsureLoadBalancer must not be used here.
+	lbStatus, err := h.ensureLoadBalancerLocked(ctx, clusterName, fresh, nodes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fresh, lbStatus, nil
+}
+
 func (h *CloudProvider) UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error {
 	if !h.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
@@ -468,7 +519,7 @@ func (h *CloudProvider) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	if !h.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
 	}
-	key := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	key := serviceLockKey(service)
 	h.mutexLock.Lock(key)
 	defer h.mutexLock.Unlock(key)
 
@@ -608,15 +659,18 @@ type LoadBalancerServiceListener struct {
 	Basic
 	kubeClient  *corev1.CoreV1Client
 	stopChannel chan struct{}
+	// stopOnce closes stopChannel, which is shared by the EndpointSlice and Services
+	// informers.
+	stopOnce sync.Once
 
 	goroutinePool       *common.ExecutePool
-	serviceCache        map[string]*v1.Service
 	invalidServiceCache *gocache.Cache
 	// sliceReconciles coalesces EndpointSlice-triggered reconciles per Service.
 	sliceReconciles sliceReconcileQueue
-	// submitSliceReconcile submits slice-triggered reconcile jobs. nil means
-	// goroutinePool.Submit; tests replace it.
-	submitSliceReconcile func(common.JobHandle)
+	// submitSliceReconcile submits slice-triggered reconcile jobs, see
+	// sliceReconcileQueue.schedule. nil means goroutinePool.SubmitWithOnDrop; tests
+	// replace it.
+	submitSliceReconcile func(job common.JobHandle, onDrop func()) bool
 }
 
 // sliceReconcileQueue coalesces EndpointSlice-triggered reconciles per Service key: at
@@ -640,8 +694,8 @@ type sliceReconcileState struct {
 // mergeSliceEventTypes returns the event type a run handling events of types cur and
 // next is dispatched with. cur is empty if no event is pending yet. endpointDeleted wins
 // so that a run never negative-caches a Service that may have just been deleted;
-// otherwise the latest type is used, which does not matter for the outcome because
-// dispatcher's extra endpointAdded check is already covered by isSupportedSvc.
+// otherwise the latest type is used, which does not matter for the outcome because the
+// dispatcher only distinguishes endpointDeleted from the other types.
 func mergeSliceEventTypes(cur, next string) string {
 	if cur == endpointDeleted || next == endpointDeleted {
 		return endpointDeleted
@@ -650,12 +704,19 @@ func mergeSliceEventTypes(cur, next string) string {
 }
 
 // schedule records an event of type eType for key. If key has no queued or running job,
-// it submits one and returns true; otherwise the event is merged into the job's next run
-// and it returns false. The job calls fn with the merged event type until no events are
-// pending; the fn passed with merged events is not used, so all events of a key must pass
-// an equivalent fn. If submit or fn panics, key is released so that later events
-// schedule a new job, and the panic propagates.
-func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.JobHandle), fn func(eType string)) bool {
+// it submits one and returns whether submit accepted it; otherwise the event is merged
+// into the job's next run and it returns false. The job calls fn with the merged event
+// type until no events are pending; the fn passed with merged events is not used, so all
+// events of a key must pass an equivalent fn. submit queues the job and reports whether
+// it was queued; it must call onDrop if a queued job is dropped without running (see
+// common.ExecutePool.SubmitWithOnDrop). If submit rejects or drops the job (e.g. the pool
+// is stopped) or submit or fn panics, key is released so that later events schedule a
+// new job; a panic propagates. Events merged into a job that is then dropped are not
+// re-submitted: a job is only dropped when the pool is stopped, which happens when this
+// replica stops leading and exits or the process shuts down; the next leader reconciles
+// from the current state.
+func (q *sliceReconcileQueue) schedule(key, eType string, submit func(job common.JobHandle, onDrop func()) bool,
+	fn func(eType string)) bool {
 	q.mu.Lock()
 	if st, ok := q.keys[key]; ok {
 		st.eType = mergeSliceEventTypes(st.eType, eType)
@@ -677,9 +738,8 @@ func (q *sliceReconcileQueue) schedule(key, eType string, submit func(common.Job
 			q.release(key, st)
 		}
 	}()
-	submit(func() { q.run(key, st, fn) })
-	submitted = true
-	return true
+	submitted = submit(func() { q.run(key, st, fn) }, func() { q.release(key, st) })
+	return submitted
 }
 
 // run calls fn until no events are pending for key, then releases key.
@@ -715,14 +775,19 @@ func (q *sliceReconcileQueue) release(key string, st *sliceReconcileState) {
 	}
 }
 
+// stopListenerSlice stops the EndpointSlice and Services informers. Closing the shared
+// stopChannel (instead of sending one value, which only one receiver gets) stops both;
+// it may be called several times.
 func (e *LoadBalancerServiceListener) stopListenerSlice() {
-	klog.Warningf("Stop listening to Endpoints")
-	e.stopChannel <- struct{}{}
+	e.stopOnce.Do(func() {
+		klog.Warningf("Stop listening to EndpointSlices and Services")
+		close(e.stopChannel)
+	})
 }
 
 // nolint: revive
 func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Service, bool)) {
-	klog.Infof("starting EndpointListener")
+	klog.Infof("starting EndpointSlice and Services listener")
 	e.goroutinePool.Start()
 
 	for {
@@ -733,8 +798,9 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 			continue
 		}
 
-		endpointSliceList, err := discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
-
+		// Connectivity check only; the informers' reflectors manage their own
+		// ResourceVersions, see endpointSliceListWatch.
+		_, err = discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
 		if err != nil {
 			klog.Errorf("failed to query a list of EndpointSlices, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -742,26 +808,13 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		}
 
 		endpointSliceInformer := cache.NewSharedIndexInformer(
-			&cache.ListWatch{
-				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return discoveryClient.EndpointSlices(metav1.NamespaceAll).List(ctx, options)
-				},
-				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return discoveryClient.EndpointSlices(metav1.NamespaceAll).Watch(ctx, options)
-				},
-			},
+			endpointSliceListWatch(discoveryClient),
 			&discoveryv1.EndpointSlice{},
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
 
-		_, err = endpointSliceInformer.AddEventHandlerWithResyncPeriod(e.sliceEventHandlers(handle), 5*time.Second)
+		_, err = endpointSliceInformer.AddEventHandler(e.sliceEventHandlers(handle))
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -770,31 +823,22 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		go endpointSliceInformer.Run(e.stopChannel)
 
 		serviceInformer := cache.NewSharedIndexInformer(
-			&cache.ListWatch{
-				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return e.kubeClient.Services(metav1.NamespaceAll).List(ctx, options)
-				},
-				WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-					if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-						options.ResourceVersion = endpointSliceList.ResourceVersion
-					}
-					return e.kubeClient.Services(metav1.NamespaceAll).Watch(ctx, options)
-				},
-			},
+			serviceListWatch(e.kubeClient),
 			&v1.Service{},
 			0,
 			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		)
-		_, err = serviceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		_, err = serviceInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
 				e.forgetInvalidService(obj)
 			},
-			UpdateFunc: func(oldObj, newObj interface{}) {
+			UpdateFunc: func(_, newObj interface{}) {
 				e.forgetInvalidService(newObj)
-				svs, _ := newObj.(*v1.Service)
+				svs, ok := serviceFromObj(newObj)
+				if !ok {
+					klog.V(4).Infof("ignoring Service update event for %T: not a Service", newObj)
+					return
+				}
 				if svs.Spec.LoadBalancerClass == nil || !e.isSupportedSvc(svs) {
 					return
 				}
@@ -802,23 +846,27 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 				klog.Infof("Found service was updated, namespace: %s, name: %s", svs.Namespace, svs.Name)
 
 				e.goroutinePool.Submit(func() {
-					klog.V(4).Infof("process endpoints: %s / %s", svs.Namespace, svs.Name)
+					klog.V(4).Infof("process service: %s / %s", svs.Namespace, svs.Name)
 					handle(svs, false)
 				})
 			},
 			DeleteFunc: func(obj interface{}) {
-				svs, _ := obj.(*v1.Service)
+				svs, ok := serviceFromObj(obj)
+				if !ok {
+					klog.V(4).Infof("ignoring Service delete event for %T: not a Service", obj)
+					return
+				}
 				if svs.Spec.LoadBalancerClass == nil || !e.isSupportedSvc(svs) {
 					return
 				}
 
 				klog.Infof("Found service was deleted, namespace: %s, name: %s", svs.Namespace, svs.Name)
 				e.goroutinePool.Submit(func() {
-					klog.V(4).Infof("process endpoints: %s / %s", svs.Namespace, svs.Name)
+					klog.V(4).Infof("process service: %s / %s", svs.Namespace, svs.Name)
 					handle(svs, true)
 				})
 			},
-		}, 5*time.Second)
+		})
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
 			time.Sleep(5 * time.Second)
@@ -828,17 +876,64 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 
 		break
 	}
-	klog.Infof("EndpointListener started")
+	klog.Infof("EndpointSlice and Services listener started")
+}
+
+// endpointSliceListWatch returns the ListWatch of the EndpointSlice informer. The
+// options, including the ResourceVersion, are passed through unchanged. The reflector
+// first lists from "0" (watch cache); a relist (e.g. after the watch ended with 410 Gone)
+// first uses the last observed ResourceVersion, and only if that LIST fails with 410
+// Expired (or "too large resource version", e.g. after etcd compaction) it retries with
+// "" (a consistent read) - see Reflector.list and relistResourceVersion in
+// vendor/k8s.io/client-go/tools/cache/reflector.go. Overriding "" or "0" with a fixed
+// version made that retry, and every later one, fail with 410 again.
+func endpointSliceListWatch(client discoveryclient.EndpointSlicesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.EndpointSlices(metav1.NamespaceAll).List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.EndpointSlices(metav1.NamespaceAll).Watch(ctx, options)
+		},
+	}
+}
+
+// serviceListWatch returns the ListWatch of the Services informer. Like
+// endpointSliceListWatch it passes the options through unchanged.
+func serviceListWatch(client corev1.ServicesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.Services(metav1.NamespaceAll).List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.Services(metav1.NamespaceAll).Watch(ctx, options)
+		},
+	}
 }
 
 // forgetInvalidService evicts the Service in obj from the not-found cache, so that slice
 // events of a Service recreated with the name of a recently deleted one are not dropped.
 func (e *LoadBalancerServiceListener) forgetInvalidService(obj interface{}) {
-	svc, ok := obj.(*v1.Service)
-	if !ok || svc == nil {
+	svc, ok := serviceFromObj(obj)
+	if !ok {
 		return
 	}
 	e.invalidServiceCache.Delete(svc.Namespace + "/" + svc.Name)
+}
+
+// serviceFromObj returns the Service carried by a Services informer event object. It
+// unwraps cache.DeletedFinalStateUnknown tombstones, which DeleteFunc receives when the
+// watch missed the deletion, and reports false for other objects, including nil and
+// typed-nil Services.
+func serviceFromObj(obj interface{}) (*v1.Service, bool) {
+	if tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown); isTombstone {
+		obj = tombstone.Obj
+	}
+	svc, ok := obj.(*v1.Service)
+	if !ok || svc == nil {
+		return nil, false
+	}
+	return svc, true
 }
 
 func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, handle func(*v1.Service, bool)) {
@@ -851,7 +946,7 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 	svc, err := e.kubeClient.Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
 		klog.Errorf("failed to query service, error: %s", err)
-		if eType != endpointDeleted && strings.Contains(err.Error(), "not found") {
+		if eType != endpointDeleted && apierrors.IsNotFound(err) {
 			e.invalidServiceCache.Set(key, err.Error(), 10*time.Minute)
 		}
 		return
@@ -869,9 +964,6 @@ func (e *LoadBalancerServiceListener) dispatcher(namespace, name, eType string, 
 
 	klog.Infof("Dispatcher service, namespace: %s, name: %s", namespace, name)
 
-	if eType == endpointAdded && svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass != LoadBalancerClass {
-		return
-	}
 	handle(svc, false)
 }
 
@@ -954,7 +1046,7 @@ func (e *LoadBalancerServiceListener) dispatchSliceEvent(obj interface{}, eType 
 
 	submit := e.submitSliceReconcile
 	if submit == nil {
-		submit = e.goroutinePool.Submit
+		submit = e.goroutinePool.SubmitWithOnDrop
 	}
 	key := namespace + "/" + name
 	scheduled := e.sliceReconciles.schedule(key, eType, submit, func(runType string) {
@@ -970,10 +1062,9 @@ func (h *CloudProvider) listenerDeploy() error {
 	listener := LoadBalancerServiceListener{
 		Basic:       h.Basic,
 		kubeClient:  h.kubeClient,
-		stopChannel: make(chan struct{}, 1),
+		stopChannel: make(chan struct{}),
 
 		goroutinePool:       common.NewExecutePool(5),
-		serviceCache:        make(map[string]*v1.Service),
 		invalidServiceCache: gocache.New(5*time.Minute, 10*time.Minute),
 	}
 
@@ -982,7 +1073,7 @@ func (h *CloudProvider) listenerDeploy() error {
 		ecsClient:       h.ecsClient,
 		securityGroupID: h.cloudConfig.VpcOpts.SecurityGroupID,
 
-		stopChannel: make(chan struct{}, 1),
+		stopChannel: make(chan struct{}),
 	}
 
 	clusterName := h.cloudControllerManagerOpts.KubeCloudShared.ClusterName
@@ -990,20 +1081,111 @@ func (h *CloudProvider) listenerDeploy() error {
 	if err != nil {
 		return fmt.Errorf("failed to elect leader in listener EndpointSlice : %s", err)
 	}
+	// The lock identity of this replica; the same string is compared with the leader
+	// identity reported by OnNewLeader.
+	identity := fmt.Sprintf("%s_%s", id, string(uuid.NewUUID()))
 
-	go leaderElection(id, h.restConfig, h.eventRecorder, func(_ context.Context) {
+	var started atomic.Bool
+	callbacks := leaderCallbacks(identity, &started, func(_ context.Context) {
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
 			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
-	}, func() {
-		listener.goroutinePool.Stop()
-		listener.stopListenerSlice()
-		secListener.stopSecurityGroupListener()
-	})
+	}, listenerStopFunc(&started, &listener, secListener), exitOnLeaderLoss)
+	go leaderElection(identity, h.restConfig, h.eventRecorder, callbacks)
 
 	return nil
+}
+
+// exitOnLeaderLoss terminates the process after the listener lost its leader lease, like
+// kube-controller-manager does. Tests must not call it.
+var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
+
+// leaderCallbacks returns the leader election callbacks of the listeners. identity is
+// this replica's lock identity (as passed to leaderElection); started is set when this
+// replica starts leading, before onSuccess is called.
+//
+// leaderelection.RunOrDie runs once: it acquires the lease (blocking until then, as the
+// context is never cancelled), renews it and, once renewing fails, calls OnStoppedLeading
+// and returns; it never contends again. OnStoppedLeading therefore always means that this
+// replica held the lease and lost it: it stops the listeners with onStop if they were
+// started and then always calls exit, so that the pod restarts and contends again.
+// client-go calls OnStartedLeading in a goroutine, so in theory the lease can be lost
+// before that goroutine runs; once OnStoppedLeading ran, OnStartedLeading does not start
+// the listeners anymore. OnNewLeader with another identity on a replica that started its
+// listeners stops them and exits as well: with client-go it normally fires right before
+// OnStoppedLeading, but it runs in its own goroutine, so a report from the standby phase
+// could in theory arrive after this replica started leading. Exiting then restarts the
+// pod instead of leaving a leader with stopped listeners. On a standby replica it does
+// nothing, so that the replica can still take over. exit is called at most once.
+func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(context.Context),
+	onStop, exit func()) leaderelection.LeaderCallbacks {
+	// mu makes "not stopped yet -> started" in OnStartedLeading atomic with respect to
+	// OnStoppedLeading and a foreign OnNewLeader, so that a start is either seen (and
+	// stopped) by them or does not happen.
+	var mu sync.Mutex
+	stopped := false
+	var exitOnce sync.Once
+	exitOnLoss := func() { exitOnce.Do(exit) }
+	return leaderelection.LeaderCallbacks{
+		OnStartedLeading: func(ctx context.Context) {
+			mu.Lock()
+			if stopped {
+				mu.Unlock()
+				klog.Warningf("[Listener EndpointSlices] leader lease already lost, not starting the listeners: %s", identity)
+				return
+			}
+			started.Store(true)
+			mu.Unlock()
+			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", identity)
+			onSuccess(ctx)
+		},
+		OnStoppedLeading: func() {
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
+			klog.Infof("[Listener EndpointSlices] leader election lost: %s", identity)
+			if started.Load() {
+				onStop()
+			}
+			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
+			exitOnLoss()
+		},
+		OnNewLeader: func(leader string) {
+			klog.Infof("[Listener EndpointSlices] leader changed to %s", leader)
+			// Compare the full identity: the hostname alone is also a substring of other
+			// replicas' identities (e.g. "ccm-1" of "ccm-10_<uuid>").
+			if leader == identity || !started.Load() {
+				return
+			}
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
+			onStop()
+			klog.Errorf("another replica (%s) leads endpoint-slice-listener, exiting so the pod restarts and contends again", leader)
+			exitOnLoss()
+		},
+	}
+}
+
+// listenerStopFunc returns the function that stops the listeners. started reports
+// whether this replica started leading; if it did not, the function does nothing,
+// because the closed stop channels and the stopped pool would break the listeners if the
+// replica takes over later (leaderCallbacks already only calls it after leading; this
+// is a safeguard). Otherwise it stops the informers before the pool, so that they do not
+// submit to a stopped pool. It may be called several times.
+func listenerStopFunc(started *atomic.Bool, listener *LoadBalancerServiceListener,
+	secListener *SecurityGroupListener) func() {
+	return func() {
+		if !started.Load() {
+			klog.V(4).Info("listeners were not started, nothing to stop")
+			return
+		}
+		listener.stopListenerSlice()
+		secListener.stopSecurityGroupListener()
+		listener.goroutinePool.Stop()
+	}
 }
 
 // loadBalancerReconciler is the part of CloudProvider that reconcileServiceLoadBalancer
@@ -1012,7 +1194,7 @@ func (h *CloudProvider) listenerDeploy() error {
 type loadBalancerReconciler interface {
 	isSupportedSvc(service *v1.Service) bool
 	GetLoadBalancer(ctx context.Context, clusterName string, service *v1.Service) (*v1.LoadBalancerStatus, bool, error)
-	EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error)
+	recreateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.Service, *v1.LoadBalancerStatus, error)
 	UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error
 	EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error
 	sendEvent(reason, msg string, service *v1.Service)
@@ -1059,10 +1241,14 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	nodeList, err := kubeClient.Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		// TODO(k8s-1.37 follow-up): client-go returns an empty, non-nil list on error, so
-		// this continues and calls UpdateLoadBalancer / EnsureLoadBalancer without any
-		// nodes. Return here instead.
-		klog.Errorf("failed to query node list: %s", err)
+		// client-go returns an empty, non-nil list on error. Reconciling with it would
+		// remove all backends from the load balancer (or recreate it without any), so
+		// skip this reconcile; the next Service or EndpointSlice event retries.
+		klog.Errorf("failed to query node list, not updating the load balancer of service %s/%s: %s",
+			service.Namespace, service.Name, err)
+		lb.sendEvent("UpdateLoadBalancerFailed",
+			fmt.Sprintf("failed to list nodes, load balancer not updated: %s", err), service)
+		return
 	}
 	nodes := make([]*v1.Node, 0, len(nodeList.Items))
 	for _, n := range nodeList.Items {
@@ -1070,7 +1256,7 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		nodes = append(nodes, &node)
 	}
 
-	lb.sendEvent("UpdateLoadBalancer", "Endpoints changed, start updating", service)
+	lb.sendEvent("UpdateLoadBalancer", "Service or EndpointSlices changed, start updating", service)
 
 	err = lb.UpdateLoadBalancer(ctx, clusterName, service, nodes)
 	if err == nil {
@@ -1085,20 +1271,19 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	// An error occurred while updating.
 	if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
-		fresh, ok := serviceForRecreate(ctx, kubeClient, service)
-		if !ok {
-			return
-		}
-		lbStatus, err := lb.EnsureLoadBalancer(ctx, clusterName, fresh, nodes)
+		fresh, lbStatus, err := lb.recreateLoadBalancer(ctx, clusterName, service, nodes)
 		if err != nil {
 			klog.Errorf("failed to ensure loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
+			return
+		}
+		if fresh == nil {
 			return
 		}
 		lb.updateService(fresh, lbStatus)
 		return
 	}
 
-	klog.Errorf("failed to synchronization endpoint, service: %s/%s, error: %s",
+	klog.Errorf("failed to update the load balancer backends, service: %s/%s, error: %s",
 		service.Namespace, service.Name, err)
 }
 
@@ -1131,7 +1316,10 @@ func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, s
 	return fresh, true
 }
 
-func leaderElection(id string, restConfig *rest.Config, recorder record.EventRecorder, onSuccess func(context.Context), onStop func()) {
+// leaderElection runs the endpoint-slice-listener election with the lock identity
+// identity.
+func leaderElection(identity string, restConfig *rest.Config, recorder record.EventRecorder,
+	callbacks leaderelection.LeaderCallbacks) {
 	leaseName := "endpoint-slice-listener"
 	leaseDuration := 60 * time.Second
 	renewDeadline := 50 * time.Second
@@ -1141,7 +1329,7 @@ func leaderElection(id string, restConfig *rest.Config, recorder record.EventRec
 		kubeSystemNamespace,
 		leaseName,
 		resourcelock.ResourceLockConfig{
-			Identity:      fmt.Sprintf("%s_%s", id, string(uuid.NewUUID())),
+			Identity:      identity,
 			EventRecorder: recorder,
 		},
 		restConfig,
@@ -1155,23 +1343,7 @@ func leaderElection(id string, restConfig *rest.Config, recorder record.EventRec
 		LeaseDuration: leaseDuration,
 		RenewDeadline: renewDeadline,
 		RetryPeriod:   retryPeriod,
-		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(ctx context.Context) {
-				klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", id)
-				onSuccess(ctx)
-			},
-			OnStoppedLeading: func() {
-				klog.Infof("[Listener EndpointSlices] leader election lost: %s", id)
-				onStop()
-			},
-			OnNewLeader: func(identity string) {
-				klog.Infof("[Listener EndpointSlices] leader chenged to %s", identity)
-				if strings.Contains(identity, id) {
-					return
-				}
-				onStop()
-			},
-		},
-		Name: leaseName,
+		Callbacks:     callbacks,
+		Name:          leaseName,
 	})
 }

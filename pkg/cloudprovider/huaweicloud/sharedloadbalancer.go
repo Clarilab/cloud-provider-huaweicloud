@@ -955,11 +955,27 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 		}
 
 		// add or remove health monitor
-		if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
+		if node, ok := healthCheckNode(service, nodes); ok {
+			if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// healthCheckNode returns the node that UpdateLoadBalancer passes to ensureHealthCheck,
+// or false if nodes is empty. The service controller deliberately calls
+// UpdateLoadBalancer with zero hosts (e.g. all nodes are not ready or excluded from
+// external load balancers) and expects the backends to be synced, so an empty list is
+// not an error: the members are synced and only the health check step is skipped.
+func healthCheckNode(service *v1.Service, nodes []*v1.Node) (*v1.Node, bool) {
+	if len(nodes) == 0 {
+		klog.V(2).Infof("UpdateLoadBalancer: no nodes for service %s/%s, skipping the health check update",
+			service.Namespace, service.Name)
+		return nil, false
+	}
+	return nodes[0], true
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer

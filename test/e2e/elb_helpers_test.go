@@ -28,7 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud"
 	"sigs.k8s.io/cloud-provider-huaweicloud/test/e2e/clients"
@@ -107,7 +107,7 @@ func scaleDeployment(namespace, name string, replicas int32) {
 	ginkgo.By(fmt.Sprintf("Scaling deployment %s/%s to %d replicas", namespace, name, replicas), func() {
 		deploy, err := kubeClient.AppsV1().Deployments(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-		deploy.Spec.Replicas = pointer.Int32(replicas)
+		deploy.Spec.Replicas = ptr.To(replicas)
 		_, err = kubeClient.AppsV1().Deployments(namespace).Update(context.TODO(), deploy, metav1.UpdateOptions{})
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
@@ -121,7 +121,7 @@ func scaleDeployment(namespace, name string, replicas int32) {
 
 func newDeploymentWithReplicas(namespace, name string, replicas int32) *appsv1.Deployment {
 	deploy := helper2.NewDeployment(namespace, name)
-	deploy.Spec.Replicas = pointer.Int32(replicas)
+	deploy.Spec.Replicas = ptr.To(replicas)
 	return deploy
 }
 

@@ -924,8 +924,10 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 		}
 
 		// add or remove health monitor
-		if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
+		if node, ok := healthCheckNode(service, nodes); ok {
+			if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

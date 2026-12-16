@@ -21,7 +21,7 @@ import (
 	v2model "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/elb/v2/model"
 	v3model "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/elb/v3/model"
 	"github.com/onsi/gomega"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
@@ -32,7 +32,7 @@ import (
 func ListSharedListeners(authOpts *config.AuthOptions, elbID string) []v2model.ListenerResp {
 	client := wrapper.SharedLoadBalanceClient{AuthOpts: authOpts}
 	listeners, err := client.ListListeners(&v2model.ListListenersRequest{
-		LoadbalancerId: pointer.String(elbID),
+		LoadbalancerId: ptr.To(elbID),
 	})
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 	return listeners
@@ -41,7 +41,7 @@ func ListSharedListeners(authOpts *config.AuthOptions, elbID string) []v2model.L
 func ListSharedPools(authOpts *config.AuthOptions, elbID string) []v2model.PoolResp {
 	client := wrapper.SharedLoadBalanceClient{AuthOpts: authOpts}
 	pools, err := client.ListPools(&v2model.ListPoolsRequest{
-		LoadbalancerId: pointer.String(elbID),
+		LoadbalancerId: ptr.To(elbID),
 	})
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 	return pools

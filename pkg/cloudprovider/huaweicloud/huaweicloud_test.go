@@ -1,10 +1,13 @@
 package huaweicloud
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,11 +19,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	discoveryclient "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/leaderelection"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/utils"
 )
 
 // newTestKubeClient returns a kube client whose requests are answered in-process by
@@ -157,6 +163,66 @@ func TestDispatcherNotFoundCache(t *testing.T) {
 			if gets.Load() != wantGets || handled != wantHandled {
 				t.Fatalf("service GETs, handle() calls = %d, %d; want %d, %d",
 					gets.Load(), handled, wantGets, wantHandled)
+			}
+		})
+	}
+}
+
+func TestDispatcherLoadBalancerClass(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	ours, foreign := LoadBalancerClass, "example.com/other-lb"
+	for _, eType := range []string{endpointAdded, endpointUpdate, endpointDeleted} {
+		for _, tt := range []struct {
+			class      *string
+			wantHandle int
+		}{
+			{class: nil, wantHandle: 1},
+			{class: &ours, wantHandle: 1},
+			// isSupportedSvc rejects foreign classes for every event type.
+			{class: &foreign, wantHandle: 0},
+		} {
+			t.Run(eType+"/"+utils.ToString(tt.class), func(t *testing.T) {
+				svc := newTestLBService(namespace, name)
+				svc.Spec.LoadBalancerClass = tt.class
+				e, _ := newTestServiceListener(t, func(string) *v1.Service { return svc })
+				handled := 0
+				e.dispatcher(namespace, name, eType, func(*v1.Service, bool) { handled++ })
+				if handled != tt.wantHandle {
+					t.Errorf("handle() calls = %d, want %d", handled, tt.wantHandle)
+				}
+			})
+		}
+	}
+}
+
+func TestDispatcherCachesOnlyNotFoundErrors(t *testing.T) {
+	const namespace, name = "example-ns", "example-svc"
+	tests := []struct {
+		name      string
+		err       *apierrors.StatusError
+		wantCache bool
+	}{
+		{name: "404", err: apierrors.NewNotFound(v1.Resource("services"), name), wantCache: true},
+		{
+			// Only the status code counts, not the wording of the message.
+			name: "other error mentioning not found",
+			err:  apierrors.NewInternalError(errors.New("example: backend not found")),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &LoadBalancerServiceListener{
+				Basic: Basic{loadbalancerOpts: &config.LoadBalancerOptions{}},
+				kubeClient: newTestKubeClient(t, func(*http.Request) (int, interface{}) {
+					return statusResponse(tt.err)
+				}),
+				invalidServiceCache: gocache.New(5*time.Minute, 10*time.Minute),
+			}
+			e.dispatcher(namespace, name, endpointUpdate, func(*v1.Service, bool) {
+				t.Error("handle() called although the Service GET failed")
+			})
+			if _, cached := e.invalidServiceCache.Get(namespace + "/" + name); cached != tt.wantCache {
+				t.Errorf("not-found cached = %v, want %v", cached, tt.wantCache)
 			}
 		})
 	}
@@ -340,13 +406,57 @@ func TestServiceKeyFromSliceObj(t *testing.T) {
 	}
 }
 
+func TestServiceFromObj(t *testing.T) {
+	svc := newTestLBService("example-ns", "example-svc")
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "example-svc-abcde", Namespace: "example-ns"},
+	}
+
+	tests := []struct {
+		name string
+		obj  interface{}
+		want *v1.Service
+	}{
+		{name: "service", obj: svc, want: svc},
+		{
+			name: "tombstone wrapping a service",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc", Obj: svc},
+			want: svc,
+		},
+		{
+			name: "tombstone wrapping a non-service object",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc-abcde", Obj: slice},
+		},
+		{name: "tombstone wrapping nil", obj: cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc"}},
+		{
+			name: "tombstone wrapping a typed nil service",
+			obj:  cache.DeletedFinalStateUnknown{Key: "example-ns/example-svc", Obj: (*v1.Service)(nil)},
+		},
+		{name: "unrelated type", obj: slice},
+		{name: "nil object", obj: nil},
+		{name: "typed nil service", obj: (*v1.Service)(nil)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := serviceFromObj(tt.obj)
+			if got != tt.want || ok != (tt.want != nil) {
+				t.Errorf("serviceFromObj() = %p, %v; want %p, %v", got, ok, tt.want, tt.want != nil)
+			}
+		})
+	}
+}
+
 // jobQueue is a fake pool submit function that only queues jobs, so that tests can run
 // them deterministically.
 type jobQueue struct {
 	jobs []common.JobHandle
 }
 
-func (q *jobQueue) submit(job common.JobHandle) { q.jobs = append(q.jobs, job) }
+func (q *jobQueue) submit(job common.JobHandle, _ func()) bool {
+	q.jobs = append(q.jobs, job)
+	return true
+}
 
 // runNext runs and removes the oldest queued job.
 func (q *jobQueue) runNext(t *testing.T) {
@@ -441,7 +551,7 @@ func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
 	}
 
 	expectPanic("submit", func() {
-		q.schedule(key, endpointUpdate, func(common.JobHandle) { panic("example submit failure") }, func(string) {})
+		q.schedule(key, endpointUpdate, func(common.JobHandle, func()) bool { panic("example submit failure") }, func(string) {})
 	})
 
 	var jobs jobQueue
@@ -455,10 +565,69 @@ func TestSliceReconcileQueueReleasesKeyOnPanic(t *testing.T) {
 	}
 }
 
+func TestSliceReconcileQueueReleasesKeyOnRejectedSubmit(t *testing.T) {
+	const key = "example-ns/example-svc"
+	stoppedPool := common.NewExecutePool(1)
+	stoppedPool.Start()
+	stoppedPool.Stop()
+
+	rejects := map[string]func(common.JobHandle, func()) bool{
+		"rejecting submit": func(common.JobHandle, func()) bool { return false },
+		"stopped pool":     stoppedPool.SubmitWithOnDrop,
+	}
+	for name, reject := range rejects {
+		t.Run(name, func(t *testing.T) {
+			var q sliceReconcileQueue
+			ran := false
+			if q.schedule(key, endpointUpdate, reject, func(string) { ran = true }) {
+				t.Fatal("schedule() with a rejected submit = true, want false")
+			}
+			var jobs jobQueue
+			if !q.schedule(key, endpointUpdate, jobs.submit, func(string) {}) {
+				t.Fatal("key not released after the job was rejected")
+			}
+			if ran {
+				t.Error("rejected job ran")
+			}
+		})
+	}
+}
+
+func TestSliceReconcileQueueReleasesKeyOnDroppedJob(t *testing.T) {
+	const key = "example-ns/example-svc"
+	pool := common.NewExecutePool(1)
+	pool.Start()
+
+	// Occupy the only worker, so that the reconcile job stays queued until Stop drops it.
+	blockerStarted, releaseBlocker := make(chan struct{}), make(chan struct{})
+	pool.Submit(func() {
+		close(blockerStarted)
+		<-releaseBlocker
+	})
+	defer close(releaseBlocker)
+	waitFor(t, blockerStarted, "blocker start")
+
+	var q sliceReconcileQueue
+	var ran atomic.Bool
+	if !q.schedule(key, endpointUpdate, pool.SubmitWithOnDrop, func(string) { ran.Store(true) }) {
+		t.Fatal("schedule() = false, want true")
+	}
+	pool.Stop()
+
+	var jobs jobQueue
+	if !q.schedule(key, endpointUpdate, jobs.submit, func(string) {}) {
+		t.Fatal("key not released after the queued job was dropped")
+	}
+	if ran.Load() {
+		t.Error("dropped job ran")
+	}
+}
+
 // startTestPool starts a real common.ExecutePool and stops it when the test ends. The
 // returned submit function counts the submitted jobs and signals on done after each job
 // (including all its runs) returned.
-func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle), submitted *atomic.Int32, done chan struct{}) {
+func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle, func()) bool, submitted *atomic.Int32,
+	done chan struct{}) {
 	t.Helper()
 	pool := common.NewExecutePool(workers)
 	pool.Start()
@@ -466,12 +635,12 @@ func startTestPool(t *testing.T, workers int) (submit func(common.JobHandle), su
 
 	submitted = &atomic.Int32{}
 	done = make(chan struct{}, 1024)
-	submit = func(job common.JobHandle) {
+	submit = func(job common.JobHandle, onDrop func()) bool {
 		submitted.Add(1)
-		pool.Submit(func() {
+		return pool.SubmitWithOnDrop(func() {
 			job()
 			done <- struct{}{}
-		})
+		}, onDrop)
 	}
 	return submit, submitted, done
 }
@@ -499,7 +668,7 @@ func TestSliceReconcileQueueExecutePool(t *testing.T) {
 		submit(func() {
 			close(blockerStarted)
 			<-releaseBlocker
-		})
+		}, nil)
 		waitFor(t, blockerStarted, "blocker start")
 
 		var runs atomic.Int32
@@ -746,4 +915,299 @@ func TestSliceEventHandlers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListWatchPassesResourceVersionThrough(t *testing.T) {
+	type request struct{ path, resourceVersion, watch string }
+	var mu sync.Mutex
+	var requests []request
+	cfg := &rest.Config{
+		Host: "https://kube-apiserver.example.invalid",
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			requests = append(requests, request{r.URL.Path, r.URL.Query().Get("resourceVersion"), r.URL.Query().Get("watch")})
+			mu.Unlock()
+			// Only the requests matter, so every request fails.
+			return nil, errors.New("example: no API server")
+		}),
+	}
+	kubeClient, err := corev1.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveryClient, err := discoveryclient.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listWatches := []struct {
+		name, path string
+		lw         *cache.ListWatch
+	}{
+		{name: "endpoint slices", path: "/apis/discovery.k8s.io/v1/endpointslices", lw: endpointSliceListWatch(discoveryClient)},
+		{name: "services", path: "/api/v1/services", lw: serviceListWatch(kubeClient)},
+		{name: "nodes", path: "/api/v1/nodes", lw: nodeListWatch(kubeClient)},
+	}
+	for _, tt := range listWatches {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			// "" and "0" are what the reflector uses for relists after compaction and for
+			// the initial list; they must not be replaced with a fixed version.
+			for _, rv := range []string{"", "0", "12345"} {
+				mu.Lock()
+				requests = nil
+				mu.Unlock()
+
+				_, _ = tt.lw.ListWithContextFunc(ctx, metav1.ListOptions{ResourceVersion: rv})
+				if w, err := tt.lw.WatchFuncWithContext(ctx, metav1.ListOptions{ResourceVersion: rv}); err == nil {
+					w.Stop()
+				}
+
+				want := []request{{tt.path, rv, ""}, {tt.path, rv, "true"}}
+				mu.Lock()
+				got := slices.Clone(requests)
+				mu.Unlock()
+				if !slices.Equal(got, want) {
+					t.Errorf("resourceVersion %q: requests = %+v, want %+v", rv, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestListenerStopFunc(t *testing.T) {
+	newListeners := func() (*LoadBalancerServiceListener, *SecurityGroupListener) {
+		return &LoadBalancerServiceListener{stopChannel: make(chan struct{}), goroutinePool: common.NewExecutePool(1)},
+			&SecurityGroupListener{stopChannel: make(chan struct{})}
+	}
+	isClosed := func(ch chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+
+	t.Run("not started", func(t *testing.T) {
+		// Standby replicas get the stop callback without ever leading; they must still
+		// be able to start the listeners when they take over.
+		listener, secListener := newListeners()
+		var started atomic.Bool
+		listenerStopFunc(&started, listener, secListener)()
+		if isClosed(listener.stopChannel) || isClosed(secListener.stopChannel) {
+			t.Error("stop channels closed on a replica that never started the listeners")
+		}
+		if !listener.goroutinePool.Submit(func() {}) {
+			t.Error("pool stopped on a replica that never started the listeners")
+		}
+	})
+
+	t.Run("started", func(t *testing.T) {
+		listener, secListener := newListeners()
+		var started atomic.Bool
+		started.Store(true)
+		stop := listenerStopFunc(&started, listener, secListener)
+		// OnNewLeader and OnStoppedLeading can both call it.
+		stop()
+		stop()
+		if !isClosed(listener.stopChannel) || !isClosed(secListener.stopChannel) {
+			t.Error("stop channels not closed")
+		}
+		if listener.goroutinePool.Submit(func() {}) {
+			t.Error("pool accepted a job after the listeners were stopped")
+		}
+	})
+
+	t.Run("informers are stopped before the pool", func(t *testing.T) {
+		// The pool is not started, so the queued job stays queued and its onDrop runs
+		// synchronously inside the pool's Stop: it observes which informers were
+		// already stopped at that time.
+		listener, secListener := newListeners()
+		var poolStopped, informersStopped atomic.Bool
+		if !listener.goroutinePool.SubmitWithOnDrop(func() { t.Error("queued job ran") }, func() {
+			poolStopped.Store(true)
+			informersStopped.Store(isClosed(listener.stopChannel) && isClosed(secListener.stopChannel))
+		}) {
+			t.Fatal("SubmitWithOnDrop() = false, want true")
+		}
+		var started atomic.Bool
+		started.Store(true)
+		listenerStopFunc(&started, listener, secListener)()
+		if !poolStopped.Load() {
+			t.Fatal("pool was not stopped")
+		}
+		if !informersStopped.Load() {
+			t.Error("pool was stopped before both informer stop channels were closed")
+		}
+	})
+}
+
+func TestLeaderCallbacks(t *testing.T) {
+	const (
+		ownIdentity   = "example-host_00000000-0000-4000-8000-000000000001"
+		otherIdentity = "other-host_00000000-0000-4000-8000-000000000002"
+		// Foreign identities that contain our hostname or our whole identity.
+		hostPrefixIdentity  = "example-host0_00000000-0000-4000-8000-000000000003"
+		containsOwnIdentity = "other-" + ownIdentity
+	)
+	newCallbacks := func() (*atomic.Bool, func() []string, leaderelection.LeaderCallbacks) {
+		var mu sync.Mutex
+		calls := []string{}
+		record := func(call string) func() {
+			return func() {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, call)
+			}
+		}
+		get := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(calls)
+		}
+		var started atomic.Bool
+		cb := leaderCallbacks(ownIdentity, &started, func(context.Context) { record("start")() }, record("stop"), record("exit"))
+		return &started, get, cb
+	}
+
+	tests := []struct {
+		name    string
+		events  func(cb leaderelection.LeaderCallbacks)
+		want    []string
+		started bool
+	}{
+		{
+			name: "leader loses the lease: stop, then exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnNewLeader(ownIdentity)
+				cb.OnStartedLeading(context.Background())
+				cb.OnStoppedLeading()
+			},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			// client-go reports the foreign leader right before OnStoppedLeading; the
+			// replica stops and exits on the first of them, exit is not repeated.
+			name: "leader sees another leader, then loses the lease: stop and exit once",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnStoppedLeading()
+			},
+			want:    []string{"start", "stop", "exit", "stop"},
+			started: true,
+		},
+		{
+			// A stale report from the standby phase arriving after the replica started
+			// leading must not leave a leader with stopped listeners.
+			name: "leader sees another leader without losing the lease: stop and exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnNewLeader(otherIdentity)
+			},
+			want:    []string{"start", "stop", "exit", "stop"},
+			started: true,
+		},
+		{
+			name: "leader sees a leader whose identity starts with its hostname: stop and exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(hostPrefixIdentity)
+			},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			name: "leader sees a leader whose identity contains its identity: stop and exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(containsOwnIdentity)
+			},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			// After a foreign leader stopped the listeners, a late OnStartedLeading must
+			// not start them again.
+			name: "OnStartedLeading after a foreign leader stopped the listeners: no restart",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnStartedLeading(context.Background())
+			},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			name: "leader sees itself: no stop",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(ownIdentity)
+			},
+			want:    []string{"start"},
+			started: true,
+		},
+		{
+			name: "standby sees a new leader: no stop, no exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnNewLeader(otherIdentity)
+				cb.OnNewLeader(hostPrefixIdentity)
+				cb.OnNewLeader(containsOwnIdentity)
+				cb.OnNewLeader(ownIdentity)
+			},
+			want: []string{},
+		},
+		{
+			// OnStoppedLeading always means the lease was held and lost.
+			name:   "stopped without started listeners: no stop, exit",
+			events: func(cb leaderelection.LeaderCallbacks) { cb.OnStoppedLeading() },
+			want:   []string{"exit"},
+		},
+		{
+			// client-go runs OnStartedLeading in a goroutine, which may run after the
+			// lease was already lost.
+			name: "OnStartedLeading after OnStoppedLeading: exit, listeners not started",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStoppedLeading()
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+			},
+			want: []string{"exit"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started, calls, cb := newCallbacks()
+			tt.events(cb)
+			if got := calls(); !slices.Equal(got, tt.want) {
+				t.Errorf("calls = %q, want %q", got, tt.want)
+			}
+			if started.Load() != tt.started {
+				t.Errorf("started = %v, want %v", started.Load(), tt.started)
+			}
+		})
+	}
+
+	t.Run("concurrent OnStartedLeading and OnStoppedLeading", func(t *testing.T) {
+		// Whichever runs first: exit is always called, and listeners that were started
+		// are also stopped.
+		for i := 0; i < 100; i++ {
+			started, calls, cb := newCallbacks()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); cb.OnStartedLeading(context.Background()) }()
+			go func() { defer wg.Done(); cb.OnStoppedLeading() }()
+			wg.Wait()
+			got := calls()
+			if !slices.Contains(got, "exit") {
+				t.Fatalf("iteration %d: calls = %q, want exit", i, got)
+			}
+			if slices.Contains(got, "start") != slices.Contains(got, "stop") || slices.Contains(got, "start") != started.Load() {
+				t.Fatalf("iteration %d: calls = %q, started = %v; started listeners must be stopped", i, got, started.Load())
+			}
+		}
+	})
 }
