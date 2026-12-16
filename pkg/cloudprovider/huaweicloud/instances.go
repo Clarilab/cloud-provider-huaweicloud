@@ -241,7 +241,7 @@ func (i *Instances) InstanceMetadata(_ context.Context, node *v1.Node) (*cloudpr
 			instance = inst
 		}
 		if err != nil {
-			klog.Warning("failed to get instance detail by provider id error: %s", err)
+			klog.Warningf("failed to get instance detail by provider id error: %s", err)
 		}
 	}
 	if instance == nil {
