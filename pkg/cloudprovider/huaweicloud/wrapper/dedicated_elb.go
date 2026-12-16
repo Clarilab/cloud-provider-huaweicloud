@@ -357,13 +357,61 @@ func (s *DedicatedLoadBalanceClient) GetMember(id string) (*model.Member, error)
 	return rst, err
 }
 
+// ListMembers returns all members of the pool of req. It follows the marker-based
+// pagination of the ELB v3 API, so that pools with more members than req.Limit (or the
+// API maximum of maxMembersPageSize if req.Limit is not set) are listed completely.
 func (s *DedicatedLoadBalanceClient) ListMembers(req *model.ListMembersRequest) ([]model.Member, error) {
-	var rst []model.Member
-	err := s.wrapper(func(c *elb.ElbClient) (interface{}, error) {
-		return c.ListMembers(req)
-	}, "Members", &rst)
+	hc, err := s.AuthOpts.GetHcClient("elb")
+	if err != nil {
+		return nil, err
+	}
+	return listAllMembers(elb.NewElbClient(hc), req)
+}
 
-	return rst, err
+// maxMembersPageSize is the maximum (and default) page size of the ELB v3 member list
+// API (ListMembersRequest.Limit: 0-2000, default 2000).
+const maxMembersPageSize int32 = 2000
+
+// listAllMembers lists all members of the pool of req page by page. Per the ELB v3 API,
+// marker is the ID of the last member of the previous page (returned as
+// page_info.next_marker) and must be used together with limit; a page with fewer than
+// limit members is the last one. req is not modified.
+func listAllMembers(c *elb.ElbClient, req *model.ListMembersRequest) ([]model.Member, error) {
+	pageReq := *req
+	limit := maxMembersPageSize
+	if req.Limit != nil && *req.Limit > 0 {
+		limit = *req.Limit
+	}
+	pageReq.Limit = &limit
+
+	var all []model.Member
+	for {
+		var rsp *model.ListMembersResponse
+		err := commonWrapper(func() (interface{}, error) {
+			return c.ListMembers(&pageReq)
+		}, OKCodes, &rsp)
+		if err != nil {
+			return nil, err
+		}
+
+		var page []model.Member
+		if rsp != nil && rsp.Members != nil {
+			page = *rsp.Members
+		}
+		all = append(all, page...)
+		if int32(len(page)) < limit {
+			return all, nil
+		}
+
+		next := page[len(page)-1].Id
+		if rsp.PageInfo != nil && rsp.PageInfo.NextMarker != nil && *rsp.PageInfo.NextMarker != "" {
+			next = *rsp.PageInfo.NextMarker
+		}
+		if pageReq.Marker != nil && *pageReq.Marker == next {
+			return nil, fmt.Errorf("listing members of pool %s: pagination marker %s did not advance", req.PoolId, next)
+		}
+		pageReq.Marker = &next
+	}
 }
 
 func (s *DedicatedLoadBalanceClient) UpdateMember(id string, req *model.UpdateMemberOption) (*model.Member, error) {
