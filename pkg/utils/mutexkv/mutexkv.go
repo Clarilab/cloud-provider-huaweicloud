@@ -17,49 +17,71 @@ limitations under the License.
 package mutexkv
 
 import (
+	"fmt"
 	"sync"
 
-	"k8s.io/klog"
+	"k8s.io/klog/v2"
 )
 
 // MutexKV is a simple key/value store for arbitrary mutexes. It can be used to
 // serialize changes across arbitrary collaborators that share knowledge of the
-// keys they must serialize on.
+// keys they must serialize on. The mutexes are not reentrant. A key's mutex is
+// removed from the store once nobody holds or waits for it, so the store does not
+// grow with every key ever used (e.g. every Service ever reconciled).
 type MutexKV struct {
 	lock  sync.Mutex
-	store map[string]*sync.Mutex
+	store map[string]*refMutex
+}
+
+// refMutex is the mutex of a key and the number of goroutines holding or waiting for
+// it. refs is guarded by MutexKV.lock.
+type refMutex struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // Lock Locks the mutex for the given key. Caller is responsible for calling Unlock
 // for the same key
 func (m *MutexKV) Lock(key string) {
-	klog.Infof("[DEBUG] Locking %q", key)
-	m.get(key).Lock()
-	klog.Infof("[DEBUG] Locked %q", key)
-}
-
-// Unlock the mutex for the given key. Caller must have called Lock for the same key first
-func (m *MutexKV) Unlock(key string) {
-	klog.Infof("[DEBUG] Unlocking %q", key)
-	m.get(key).Unlock()
-	klog.Infof("[DEBUG] Unlocked %q", key)
-}
-
-// Returns a mutex for the given key, no guarantee of its lock status
-func (m *MutexKV) get(key string) *sync.Mutex {
+	klog.V(5).Infof("Locking %q", key)
 	m.lock.Lock()
-	defer m.lock.Unlock()
-	mutex, ok := m.store[key]
+	entry, ok := m.store[key]
 	if !ok {
-		mutex = &sync.Mutex{}
-		m.store[key] = mutex
+		entry = &refMutex{}
+		m.store[key] = entry
 	}
-	return mutex
+	entry.refs++
+	m.lock.Unlock()
+
+	entry.mu.Lock()
+	klog.V(5).Infof("Locked %q", key)
+}
+
+// Unlock the mutex for the given key. Caller must have called Lock for the same key
+// first; unlocking a key that is not locked panics.
+func (m *MutexKV) Unlock(key string) {
+	klog.V(5).Infof("Unlocking %q", key)
+	m.lock.Lock()
+	entry, ok := m.store[key]
+	if !ok {
+		m.lock.Unlock()
+		panic(fmt.Sprintf("mutexkv: Unlock of unlocked key %q", key))
+	}
+	entry.refs--
+	if entry.refs == 0 {
+		// Nobody holds (except the caller) or waits for the mutex anymore; a later Lock
+		// creates a new one.
+		delete(m.store, key)
+	}
+	m.lock.Unlock()
+
+	entry.mu.Unlock()
+	klog.V(5).Infof("Unlocked %q", key)
 }
 
 // NewMutexKV returns a properly initialized MutexKV
 func NewMutexKV() *MutexKV {
 	return &MutexKV{
-		store: make(map[string]*sync.Mutex),
+		store: make(map[string]*refMutex),
 	}
 }
