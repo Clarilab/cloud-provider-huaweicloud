@@ -1113,16 +1113,21 @@ var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
 // started and then always calls exit, so that the pod restarts and contends again.
 // client-go calls OnStartedLeading in a goroutine, so in theory the lease can be lost
 // before that goroutine runs; once OnStoppedLeading ran, OnStartedLeading does not start
-// the listeners anymore. OnNewLeader with another identity stops the listeners of a
-// replica that led (OnStoppedLeading follows); on a standby replica it does nothing, so
-// that the replica can still take over.
+// the listeners anymore. OnNewLeader with another identity on a replica that started its
+// listeners stops them and exits as well: with client-go it normally fires right before
+// OnStoppedLeading, but it runs in its own goroutine, so a report from the standby phase
+// could in theory arrive after this replica started leading. Exiting then restarts the
+// pod instead of leaving a leader with stopped listeners. On a standby replica it does
+// nothing, so that the replica can still take over. exit is called at most once.
 func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(context.Context),
 	onStop, exit func()) leaderelection.LeaderCallbacks {
 	// mu makes "not stopped yet -> started" in OnStartedLeading atomic with respect to
-	// OnStoppedLeading, so that a start is either seen (and stopped) by OnStoppedLeading
-	// or does not happen.
+	// OnStoppedLeading and a foreign OnNewLeader, so that a start is either seen (and
+	// stopped) by them or does not happen.
 	var mu sync.Mutex
 	stopped := false
+	var exitOnce sync.Once
+	exitOnLoss := func() { exitOnce.Do(exit) }
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(ctx context.Context) {
 			mu.Lock()
@@ -1145,7 +1150,7 @@ func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(conte
 				onStop()
 			}
 			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
-			exit()
+			exitOnLoss()
 		},
 		OnNewLeader: func(leader string) {
 			klog.Infof("[Listener EndpointSlices] leader changed to %s", leader)
@@ -1154,7 +1159,12 @@ func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(conte
 			if leader == identity || !started.Load() {
 				return
 			}
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
 			onStop()
+			klog.Errorf("another replica (%s) leads endpoint-slice-listener, exiting so the pod restarts and contends again", leader)
+			exitOnLoss()
 		},
 	}
 }

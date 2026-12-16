@@ -1088,31 +1088,57 @@ func TestLeaderCallbacks(t *testing.T) {
 			started: true,
 		},
 		{
-			name: "leader sees another leader: stop, exit only once the lease is lost",
+			// client-go reports the foreign leader right before OnStoppedLeading; the
+			// replica stops and exits on the first of them, exit is not repeated.
+			name: "leader sees another leader, then loses the lease: stop and exit once",
 			events: func(cb leaderelection.LeaderCallbacks) {
 				cb.OnStartedLeading(context.Background())
 				cb.OnNewLeader(otherIdentity)
 				cb.OnStoppedLeading()
 			},
-			want:    []string{"start", "stop", "stop", "exit"},
+			want:    []string{"start", "stop", "exit", "stop"},
 			started: true,
 		},
 		{
-			name: "leader sees a leader whose identity starts with its hostname: stop",
+			// A stale report from the standby phase arriving after the replica started
+			// leading must not leave a leader with stopped listeners.
+			name: "leader sees another leader without losing the lease: stop and exit",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnNewLeader(otherIdentity)
+			},
+			want:    []string{"start", "stop", "exit", "stop"},
+			started: true,
+		},
+		{
+			name: "leader sees a leader whose identity starts with its hostname: stop and exit",
 			events: func(cb leaderelection.LeaderCallbacks) {
 				cb.OnStartedLeading(context.Background())
 				cb.OnNewLeader(hostPrefixIdentity)
 			},
-			want:    []string{"start", "stop"},
+			want:    []string{"start", "stop", "exit"},
 			started: true,
 		},
 		{
-			name: "leader sees a leader whose identity contains its identity: stop",
+			name: "leader sees a leader whose identity contains its identity: stop and exit",
 			events: func(cb leaderelection.LeaderCallbacks) {
 				cb.OnStartedLeading(context.Background())
 				cb.OnNewLeader(containsOwnIdentity)
 			},
-			want:    []string{"start", "stop"},
+			want:    []string{"start", "stop", "exit"},
+			started: true,
+		},
+		{
+			// After a foreign leader stopped the listeners, a late OnStartedLeading must
+			// not start them again.
+			name: "OnStartedLeading after a foreign leader stopped the listeners: no restart",
+			events: func(cb leaderelection.LeaderCallbacks) {
+				cb.OnStartedLeading(context.Background())
+				cb.OnNewLeader(otherIdentity)
+				cb.OnStartedLeading(context.Background())
+			},
+			want:    []string{"start", "stop", "exit"},
 			started: true,
 		},
 		{
