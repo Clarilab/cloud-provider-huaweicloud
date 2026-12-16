@@ -20,7 +20,7 @@ import (
 	"reflect"
 	"testing"
 
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 func TestReflectBasicType(t *testing.T) {
@@ -208,7 +208,7 @@ func TestReflectBasicType(t *testing.T) {
 				Value: struct {
 					TestVal *string
 				}{
-					TestVal: pointer.String("Abcdefg"),
+					TestVal: ptr.To("Abcdefg"),
 				},
 			},
 			keys:     "Value.TestVal",
@@ -224,7 +224,7 @@ func TestReflectBasicType(t *testing.T) {
 				Value: &struct {
 					TestVal *string
 				}{
-					TestVal: pointer.String("Abcdefg"),
+					TestVal: ptr.To("Abcdefg"),
 				},
 			},
 			keys:     "Value.TestVal",

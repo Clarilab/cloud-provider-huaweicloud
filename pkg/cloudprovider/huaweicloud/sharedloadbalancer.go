@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	eipmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/eip/v2/model"
 	elbmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/elb/v2/model"
@@ -784,15 +784,15 @@ func (l *SharedLoadBalancer) createListener(loadbalancerID string, service *v1.S
 	// Set timeout parameters
 	globalOpts := l.loadbalancerOpts
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, globalOpts.IdleTimeout); timeout != 0 {
-		createOpt.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		createOpt.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 
 	if protocol == ProtocolHTTP || protocol == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, globalOpts.RequestTimeout); timeout != 0 {
-			createOpt.ClientTimeout = pointer.Int32(int32(timeout))
+			createOpt.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, globalOpts.ResponseTimeout); timeout != 0 {
-			createOpt.MemberTimeout = pointer.Int32(int32(timeout))
+			createOpt.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
@@ -824,14 +824,14 @@ func (l *SharedLoadBalancer) updateListener(listener *elbmodel.ListenerResp, ser
 	// Set timeout parameters
 	globalOpts := l.loadbalancerOpts
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, globalOpts.IdleTimeout); timeout != 0 {
-		updateOpt.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		updateOpt.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 	if listener.Protocol.Value() == ProtocolHTTP || listener.Protocol.Value() == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, globalOpts.RequestTimeout); timeout != 0 {
-			updateOpt.ClientTimeout = pointer.Int32(int32(timeout))
+			updateOpt.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, globalOpts.ResponseTimeout); timeout != 0 {
-			updateOpt.MemberTimeout = pointer.Int32(int32(timeout))
+			updateOpt.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
@@ -955,11 +955,27 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 		}
 
 		// add or remove health monitor
-		if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
+		if node, ok := healthCheckNode(service, nodes); ok {
+			if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// healthCheckNode returns the node that UpdateLoadBalancer passes to ensureHealthCheck,
+// or false if nodes is empty. The service controller deliberately calls
+// UpdateLoadBalancer with zero hosts (e.g. all nodes are not ready or excluded from
+// external load balancers) and expects the backends to be synced, so an empty list is
+// not an error: the members are synced and only the health check step is skipped.
+func healthCheckNode(service *v1.Service, nodes []*v1.Node) (*v1.Node, bool) {
+	if len(nodes) == 0 {
+		klog.V(2).Infof("UpdateLoadBalancer: no nodes for service %s/%s, skipping the health check update",
+			service.Namespace, service.Name)
+		return nil, false
+	}
+	return nodes[0], true
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer

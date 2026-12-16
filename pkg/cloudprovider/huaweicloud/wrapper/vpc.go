@@ -42,7 +42,10 @@ func (c *VpcClient) DeleteSecurityGroupRule(ruleID string) error {
 
 func (c *VpcClient) wrapper(handler func(*vpc.VpcClient) (interface{}, error), args ...interface{}) error {
 	return commonWrapper(func() (interface{}, error) {
-		hc := c.AuthOpts.GetHcClient("vpc")
+		hc, err := c.AuthOpts.GetHcClient("vpc")
+		if err != nil {
+			return nil, err
+		}
 		return handler(vpc.NewVpcClient(hc))
 	}, OKCodes, args...)
 }

@@ -2,6 +2,7 @@ package huaweicloud
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ type SecurityGroupListener struct {
 	securityGroupID string
 
 	stopChannel chan struct{}
+	stopOnce    sync.Once
 }
 
 // nolint: revive
@@ -47,33 +49,22 @@ func (s *SecurityGroupListener) startSecurityGroupListener() {
 
 // nolint: revive
 func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndexInformer, error) {
-	nodeList, err := s.kubeClient.Nodes().List(context.TODO(), metav1.ListOptions{})
+	// Connectivity check only; the informer's reflector manages its own
+	// ResourceVersions, see nodeListWatch.
+	_, err := s.kubeClient.Nodes().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
 		klog.Errorf("failed to query a list of node, try again later, error: %s", err)
 		time.Sleep(5 * time.Second)
 		return nil, err
 	}
 	nodeInformer := cache.NewSharedIndexInformer(
-		&cache.ListWatch{
-			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
-				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-					options.ResourceVersion = nodeList.ResourceVersion
-				}
-				return s.kubeClient.Nodes().List(context.TODO(), options)
-			},
-			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-				if options.ResourceVersion == "" || options.ResourceVersion == "0" {
-					options.ResourceVersion = nodeList.ResourceVersion
-				}
-				return s.kubeClient.Nodes().Watch(context.TODO(), options)
-			},
-		},
+		nodeListWatch(s.kubeClient),
 		&v1.Node{},
 		0,
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 	)
 
-	_, err = nodeInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	_, err = nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			kubeNode, ok := obj.(*v1.Node)
 			if !ok {
@@ -111,7 +102,7 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 				klog.Errorf("failed to disassociate security group %s from ECS %s: %s", s.securityGroupID, ecsNode.Id, err)
 			}
 		},
-	}, 5*time.Second)
+	})
 	if err != nil {
 		klog.Errorf("failed to start nodeEventHandler, try again later, error: %s", err)
 		time.Sleep(5 * time.Second)
@@ -120,7 +111,25 @@ func (s *SecurityGroupListener) CreateSecurityGroupInformer() (cache.SharedIndex
 	return nodeInformer, nil
 }
 
+// nodeListWatch returns the ListWatch of the Node informer. Like endpointSliceListWatch
+// it passes the options, including the ResourceVersion, through unchanged.
+func nodeListWatch(client corev1.NodesGetter) *cache.ListWatch {
+	return &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return client.Nodes().List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return client.Nodes().Watch(ctx, options)
+		},
+	}
+}
+
+// stopSecurityGroupListener stops the Node informer. Closing stopChannel (instead of
+// sending one value, which only one of the informer's goroutines receives) stops it
+// completely; it may be called several times.
 func (s *SecurityGroupListener) stopSecurityGroupListener() {
-	klog.Warningf("Stop listening to Security Group")
-	s.stopChannel <- struct{}{}
+	s.stopOnce.Do(func() {
+		klog.Warningf("Stop listening to Security Group")
+		close(s.stopChannel)
+	})
 }

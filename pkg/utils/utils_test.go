@@ -20,7 +20,7 @@ import (
 	"net/http"
 	"testing"
 
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 func TestIsStrSliceContains(t *testing.T) {
@@ -133,11 +133,11 @@ func TestToJsonStr(t *testing.T) {
 				Field6 *bool
 			}{
 				Field1: "abcd",
-				Field2: pointer.String("abcd"),
+				Field2: ptr.To("abcd"),
 				Field3: 123,
-				Field4: pointer.Int(123),
+				Field4: ptr.To(123),
 				Field5: true,
-				Field6: pointer.Bool(true),
+				Field6: ptr.To(true),
 			},
 			expected: `{"Field1":"abcd","Field2":"abcd","Field3":123,"Field4":123,"Field5":true,"Field6":true}`,
 		},
@@ -148,7 +148,7 @@ func TestToJsonStr(t *testing.T) {
 		},
 		{
 			name:     "test3",
-			object:   pointer.Int(123),
+			object:   ptr.To(123),
 			expected: "123",
 		},
 		{
@@ -158,7 +158,7 @@ func TestToJsonStr(t *testing.T) {
 		},
 		{
 			name:     "test5",
-			object:   pointer.String("abcd"),
+			object:   ptr.To("abcd"),
 			expected: "abcd",
 		},
 		{
@@ -168,7 +168,7 @@ func TestToJsonStr(t *testing.T) {
 		},
 		{
 			name:     "test7",
-			object:   pointer.Bool(true),
+			object:   ptr.To(true),
 			expected: "true",
 		},
 		{
