@@ -711,7 +711,10 @@ func mergeSliceEventTypes(cur, next string) string {
 // it was queued; it must call onDrop if a queued job is dropped without running (see
 // common.ExecutePool.SubmitWithOnDrop). If submit rejects or drops the job (e.g. the pool
 // is stopped) or submit or fn panics, key is released so that later events schedule a
-// new job; a panic propagates.
+// new job; a panic propagates. Events merged into a job that is then dropped are not
+// re-submitted: a job is only dropped when the pool is stopped, which happens when this
+// replica stops leading and exits or the process shuts down; the next leader reconciles
+// from the current state.
 func (q *sliceReconcileQueue) schedule(key, eType string, submit func(job common.JobHandle, onDrop func()) bool,
 	fn func(eType string)) bool {
 	q.mu.Lock()

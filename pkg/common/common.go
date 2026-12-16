@@ -66,7 +66,8 @@ func WaitForCompleted(condition wait.ConditionFunc) error {
 type JobHandle func()
 
 // queuedJob is a job in the queue of an ExecutePool. onDrop, if set, is called instead of
-// run if the pool is stopped before a worker runs the job.
+// run if the job is dropped because the pool was stopped before a worker started it (see
+// SubmitWithOnDrop).
 type queuedJob struct {
 	run    JobHandle
 	onDrop func()
@@ -74,7 +75,8 @@ type queuedJob struct {
 
 // ExecutePool runs submitted jobs on a fixed number of worker goroutines. Stop is
 // permanent: a stopped pool does not start again, rejects new jobs and drops the queued
-// ones.
+// ones. Stop does not wait for or interrupt running jobs, and a job that a worker
+// dequeued just before Stop may still start (see Stop).
 type ExecutePool struct {
 	workerNum int
 	queueCh   chan queuedJob
@@ -124,8 +126,11 @@ func (w *ExecutePool) Start() {
 				select {
 				case job := <-w.queueCh:
 					// select picks randomly among ready cases, so a worker can receive a
-					// job after Stop; it must not run then (e.g. load balancer writes of a
-					// replica that just lost its leader lease).
+					// job after Stop; it is dropped then (e.g. load balancer writes of a
+					// replica that just lost its leader lease). This narrows, but does not
+					// close, the window: a job dequeued just before Stop passes this check
+					// and still starts. The lease-loss path exits the process right after
+					// Stop, which also ends such jobs.
 					if w.isStopped() {
 						dropJob(job)
 						continue
@@ -166,7 +171,9 @@ func runJob(job JobHandle) {
 	job()
 }
 
-// dropJob drops a queued job of a stopped pool.
+// dropJob drops a dequeued job of a stopped pool and calls its onDrop on the calling
+// goroutine: the Stop caller, a worker, or a submitter that drains after its send raced
+// with Stop.
 func dropJob(job queuedJob) {
 	klog.V(4).Info("goroutine pool is stopped, dropping a queued job")
 	if job.onDrop != nil {
@@ -195,9 +202,11 @@ func (w *ExecutePool) isStopped() bool {
 	}
 }
 
-// Stop stops the workers and drops the queued jobs, calling their onDrop callbacks
-// (see SubmitWithOnDrop). Jobs that are already running are not interrupted. It may be
-// called several times and on a pool that was never started.
+// Stop stops the workers and drops the jobs still in the queue, calling their onDrop
+// callbacks (see SubmitWithOnDrop), some of them on the calling goroutine. It does not
+// wait for or interrupt running jobs; a job that a worker dequeued just before Stop may
+// still start after Stop returned. It may be called several times and on a pool that
+// was never started.
 func (w *ExecutePool) Stop() {
 	w.stopOnce.Do(func() {
 		close(w.done)
@@ -212,10 +221,19 @@ func (w *ExecutePool) Submit(work JobHandle) bool {
 
 // SubmitWithOnDrop queues work and reports whether it was queued. It blocks while the
 // queue is full. Work submitted to a stopped pool is rejected (logged, not run, onDrop
-// not called); work submitted before Start runs once the pool is started. Queued work is
-// dropped if the pool is stopped before a worker picks it up; then onDrop, if not nil,
-// is called instead, exactly once, so that callers can release resources held for the
-// job.
+// not called); work submitted before Start runs once the pool is started.
+//
+// Queued work (true returned) either starts on a worker or is dropped because the pool
+// was stopped first; then onDrop, if not nil, is called instead of work, exactly once, so
+// that callers can release resources held for the job. A job dequeued just before Stop
+// may still start, see Stop.
+//
+// onDrop may run on the goroutine of the Stop caller, of a worker, or of any
+// SubmitWithOnDrop call that drains the queue (this one or another submitter's). It
+// must not block and must not take locks that callers of Stop or SubmitWithOnDrop may
+// hold while calling them. For example, the EndpointSlice listener's onDrop
+// (sliceReconcileQueue.release) only takes the queue's own mutex, which its schedule
+// does not hold while submitting.
 func (w *ExecutePool) SubmitWithOnDrop(work JobHandle, onDrop func()) bool {
 	if w.isStopped() {
 		klog.Warning("goroutine pool is stopped, dropping the submitted job")
