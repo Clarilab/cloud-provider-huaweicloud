@@ -1316,34 +1316,51 @@ func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, s
 	return fresh, true
 }
 
+// Timings of the endpoint-slice-listener election. After the last successful renew at
+// T, client-go's renew loop (leaderelection.go, LeaderElector.renew) waits RetryPeriod,
+// then retries every RetryPeriod until RenewDeadline has passed, so the leader gives up
+// (and calls OnStoppedLeading) at about T + RetryPeriod + RenewDeadline. A standby may
+// acquire the lease LeaseDuration after it observed that renew, i.e. not before
+// T + LeaseDuration. listenerRenewDeadline + listenerRetryPeriod <= listenerLeaseDuration
+// therefore keeps two replicas from leading at the same time (here with a 10s margin).
+// NewLeaderElector additionally requires LeaseDuration > RenewDeadline >
+// JitterFactor (1.2) * RetryPeriod.
+const (
+	listenerLeaseName     = "endpoint-slice-listener"
+	listenerLeaseDuration = 60 * time.Second
+	listenerRenewDeadline = 40 * time.Second
+	listenerRetryPeriod   = 10 * time.Second
+)
+
+// listenerElectionConfig returns the leader election config of the
+// endpoint-slice-listener election.
+func listenerElectionConfig(lock resourcelock.Interface, callbacks leaderelection.LeaderCallbacks) leaderelection.LeaderElectionConfig {
+	return leaderelection.LeaderElectionConfig{
+		Lock:          lock,
+		LeaseDuration: listenerLeaseDuration,
+		RenewDeadline: listenerRenewDeadline,
+		RetryPeriod:   listenerRetryPeriod,
+		Callbacks:     callbacks,
+		Name:          listenerLeaseName,
+	}
+}
+
 // leaderElection runs the endpoint-slice-listener election with the lock identity
 // identity.
 func leaderElection(identity string, restConfig *rest.Config, recorder record.EventRecorder,
 	callbacks leaderelection.LeaderCallbacks) {
-	leaseName := "endpoint-slice-listener"
-	leaseDuration := 60 * time.Second
-	renewDeadline := 50 * time.Second
-	retryPeriod := 30 * time.Second
-
 	configmapLock, err := resourcelock.NewFromKubeconfig(resourcelock.LeasesResourceLock,
 		kubeSystemNamespace,
-		leaseName,
+		listenerLeaseName,
 		resourcelock.ResourceLockConfig{
 			Identity:      identity,
 			EventRecorder: recorder,
 		},
 		restConfig,
-		renewDeadline)
+		listenerRenewDeadline)
 	if err != nil {
 		klog.Fatalf("error creating lock: %v", err)
 	}
 
-	leaderelection.RunOrDie(context.TODO(), leaderelection.LeaderElectionConfig{
-		Lock:          configmapLock,
-		LeaseDuration: leaseDuration,
-		RenewDeadline: renewDeadline,
-		RetryPeriod:   retryPeriod,
-		Callbacks:     callbacks,
-		Name:          leaseName,
-	})
+	leaderelection.RunOrDie(context.TODO(), listenerElectionConfig(configmapLock, callbacks))
 }
