@@ -126,10 +126,22 @@ func (f *fakeLoadBalancerReconciler) updateService(service *v1.Service, lbStatus
 	}
 }
 
+// withTestLBClass sets spec.loadBalancerClass to the class of this provider: the service
+// controller ignores such Services, so only the listener creates and deletes their load
+// balancer.
+func withTestLBClass(svc *v1.Service) *v1.Service {
+	class := LoadBalancerClass
+	svc.Spec.LoadBalancerClass = &class
+	return svc
+}
+
 func TestReconcileServiceLoadBalancer(t *testing.T) {
 	// The reconciled object is a snapshot at resourceVersion 1, the API server has 2.
+	// stale has no loadBalancerClass (the service controller creates and deletes its load
+	// balancer), staleClassed has ours (the listener does).
 	stale := newTestReconcileService(testUID, "1", false)
-	fresh := newTestReconcileService(testUID, "2", false)
+	staleClassed := withTestLBClass(newTestReconcileService(testUID, "1", false))
+	fresh := withTestLBClass(newTestReconcileService(testUID, "2", false))
 
 	lbNotFound := status.Error(codes.NotFound, "example: load balancer not found")
 	noListener := errors.New("error, can not find a listener matching example-port")
@@ -160,13 +172,21 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 		},
 		{
 			name:      "delete",
-			service:   stale,
+			service:   staleClassed,
 			isDelete:  true,
 			wantCalls: []string{"EnsureLoadBalancerDeleted"},
 		},
 		{
-			name:      "failed delete sends an event",
+			// The service controller deletes it (finalizer); deleting it from the listener as
+			// well would race with it from another pod.
+			name:      "delete without class is left to the service controller",
 			service:   stale,
+			isDelete:  true,
+			wantCalls: []string{},
+		},
+		{
+			name:      "failed delete sends an event",
+			service:   staleClassed,
 			isDelete:  true,
 			deleteErr: errors.New("example delete failure"),
 			wantCalls: []string{"EnsureLoadBalancerDeleted", "sendWarningEvent DeleteLoadBalancer"},
@@ -179,27 +199,41 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 		},
 		{
 			name:          "missing load balancer is recreated and the fresh service patched",
-			service:       stale,
+			service:       staleClassed,
 			updateErr:     lbNotFound,
 			recreateFresh: fresh,
 			wantCalls:     recreated,
 		},
 		{
 			name:          "missing listener is recreated and the fresh service patched",
-			service:       stale,
+			service:       staleClassed,
 			updateErr:     noListener,
 			recreateFresh: fresh,
 			wantCalls:     recreated,
 		},
 		{
-			name:      "skipped recreate does not patch",
+			// The service controller creates it; creating it here as well created two ELBs
+			// with the same name when both ran at the same time in different pods.
+			name:      "missing load balancer without class is left to the service controller",
 			service:   stale,
+			updateErr: lbNotFound,
+			wantCalls: updateOnly,
+		},
+		{
+			name:      "missing listener without class is left to the service controller",
+			service:   stale,
+			updateErr: noListener,
+			wantCalls: updateOnly,
+		},
+		{
+			name:      "skipped recreate does not patch",
+			service:   staleClassed,
 			updateErr: lbNotFound,
 			wantCalls: recreateCalled,
 		},
 		{
 			name:        "failed recreate does not patch",
-			service:     stale,
+			service:     staleClassed,
 			updateErr:   noListener,
 			recreateErr: errors.New("example ensure failure"),
 			wantCalls:   recreateCalled,
@@ -260,7 +294,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 				(len(lb.nodes) != 1 || lb.nodes[0].Name != "example-node-1") {
 				t.Errorf("UpdateLoadBalancer() nodes = %v, want [example-node-1]", lb.nodes)
 			}
-			if tt.isDelete && lb.deleted != tt.service {
+			if slices.Contains(tt.wantCalls, "EnsureLoadBalancerDeleted") && lb.deleted != tt.service {
 				t.Errorf("EnsureLoadBalancerDeleted() got %p, want the reconciled service %p", lb.deleted, tt.service)
 			}
 			if slices.Contains(tt.wantCalls, "recreateLoadBalancer") && lb.recreated != tt.service {
