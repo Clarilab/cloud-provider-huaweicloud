@@ -307,6 +307,9 @@ func (b Basic) getPrimaryIP(ip string) (string, error) {
 type CloudProvider struct {
 	Basic
 	providers map[LoadBalanceVersion]cloudprovider.LoadBalancer
+	// listeners are the EndpointSlice and security group listeners started by
+	// listenerDeploy, see Shutdown.
+	listeners *listenerRuntime
 }
 
 type LoadBalanceVersion int
@@ -1098,70 +1101,198 @@ func (h *CloudProvider) listenerDeploy() error {
 	// identity reported by OnNewLeader.
 	identity := fmt.Sprintf("%s_%s", id, string(uuid.NewUUID()))
 
-	var started atomic.Bool
-	callbacks := leaderCallbacks(identity, &started, func(_ context.Context) {
+	lock, err := newListenerLock(identity, h.restConfig, h.eventRecorder)
+	if err != nil {
+		return err
+	}
+
+	started := &atomic.Bool{}
+	leadership := &listenerLeadership{}
+	stop := listenerStopFunc(started, &listener, secListener)
+	callbacks := leaderCallbacks(identity, started, leadership, func(_ context.Context) {
 		go secListener.startSecurityGroupListener()
 
 		listener.startEndpointListener(func(service *v1.Service, isDelete bool) {
 			h.reconcileServiceLoadBalancer(clusterName, service, isDelete)
 		})
-	}, listenerStopFunc(&started, &listener, secListener), exitOnLeaderLoss)
-	go leaderElection(identity, h.restConfig, h.eventRecorder, callbacks)
+	}, stop, exitOnLeaderLoss)
+	h.listeners = startListenerElection(lock, callbacks, started, leadership, stop, listener.goroutinePool)
 
 	return nil
+}
+
+// listenerDrainTimeout bounds how long Shutdown waits for running listener jobs (load
+// balancer updates) before it releases the endpoint-slice-listener lease.
+const listenerDrainTimeout = 10 * time.Second
+
+// listenerRuntime is what Shutdown needs to stop the listeners of this replica.
+type listenerRuntime struct {
+	started    *atomic.Bool
+	leadership *listenerLeadership
+	// stop stops the informers and then the pool (listenerStopFunc).
+	stop func()
+	pool *common.ExecutePool
+	// cancel cancels the context of the leader election; done is closed when it returned.
+	cancel context.CancelFunc
+	done   <-chan struct{}
+	// drainTimeout bounds how long shutdown waits for running jobs; listenerDrainTimeout
+	// in production, shorter in tests.
+	drainTimeout time.Duration
+}
+
+// startListenerElection runs the endpoint-slice-listener election with lock and callbacks
+// in a goroutine and returns its runtime.
+func startListenerElection(lock resourcelock.Interface, callbacks leaderelection.LeaderCallbacks, started *atomic.Bool,
+	leadership *listenerLeadership, stop func(), pool *common.ExecutePool) *listenerRuntime {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		leaderElection(ctx, lock, callbacks)
+	}()
+	return &listenerRuntime{
+		started:      started,
+		leadership:   leadership,
+		stop:         stop,
+		pool:         pool,
+		cancel:       cancel,
+		done:         done,
+		drainTimeout: listenerDrainTimeout,
+	}
+}
+
+// Shutdown stops the EndpointSlice and security group listeners of this replica for a
+// graceful process shutdown and hands the endpoint-slice-listener lease over, in this
+// order:
+//  1. mark the election as shutting down, so that the listeners are not started anymore
+//     and the end of the election is not taken for a lost lease (no exit);
+//  2. if this replica leads: stop the informers (no new jobs), stop the pool (queued jobs
+//     are dropped) and wait up to listenerDrainTimeout (bounded by ctx) for the running
+//     jobs, so that this replica no longer calls the ELB API when the next leader starts;
+//  3. cancel the election context: the leader releases the lease (ReleaseOnCancel), so a
+//     standby acquires it within its RetryPeriod instead of after LeaseDuration; a
+//     standby stops contending;
+//  4. wait (bounded by ctx) until the election has returned.
+//
+// It returns an error if ctx ends before the election returned. The caller exits the
+// process afterwards.
+func (h *CloudProvider) Shutdown(ctx context.Context) error {
+	if h.listeners == nil {
+		return nil
+	}
+	return h.listeners.shutdown(ctx)
+}
+
+func (r *listenerRuntime) shutdown(ctx context.Context) error {
+	if r.leadership.beginShutdown(r.started) {
+		klog.Infof("shutting down the EndpointSlice listener, waiting up to %s for running jobs", r.drainTimeout)
+		r.stop()
+		drainCtx, cancel := context.WithTimeout(ctx, r.drainTimeout)
+		drained := r.pool.Wait(drainCtx)
+		cancel()
+		if !drained {
+			klog.Warningf("EndpointSlice listener jobs still running after %s, releasing the lease anyway",
+				r.drainTimeout)
+		}
+	}
+
+	r.cancel()
+	select {
+	case <-r.done:
+		klog.Info("endpoint-slice-listener election stopped")
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("endpoint-slice-listener election did not stop in time: %w", ctx.Err())
+	}
 }
 
 // exitOnLeaderLoss terminates the process after the listener lost its leader lease, like
 // kube-controller-manager does. Tests must not call it.
 var exitOnLeaderLoss = func() { klog.FlushAndExit(klog.ExitFlushTimeout, 1) }
 
+// listenerLeadership is the state of the listeners' leader election that Shutdown shares
+// with the callbacks of leaderCallbacks.
+type listenerLeadership struct {
+	mu sync.Mutex
+	// stopped is set once the lease was lost, another leader was seen, or shutdown began:
+	// from then on OnStartedLeading does not start the listeners.
+	stopped bool
+	// shuttingDown is set by beginShutdown: the election ends because the process shuts
+	// down, not because the lease was lost.
+	shuttingDown bool
+}
+
+// beginShutdown marks the election as ending for a shutdown and reports whether this
+// replica started its listeners. Afterwards OnStartedLeading no longer starts them, so
+// the result does not change anymore.
+func (l *listenerLeadership) beginShutdown(started *atomic.Bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stopped = true
+	l.shuttingDown = true
+	return started.Load()
+}
+
 // leaderCallbacks returns the leader election callbacks of the listeners. identity is
 // this replica's lock identity (as passed to leaderElection); started is set when this
-// replica starts leading, before onSuccess is called.
+// replica starts leading, before onSuccess is called; state is shared with Shutdown.
 //
-// leaderelection.RunOrDie runs once: it acquires the lease (blocking until then, as the
-// context is never cancelled), renews it and, once renewing fails, calls OnStoppedLeading
-// and returns; it never contends again. OnStoppedLeading therefore always means that this
+// leaderelection.RunOrDie runs once: it acquires the lease (blocking until then or until
+// its context is cancelled by Shutdown), renews it and, once renewing fails or the context
+// is cancelled, calls OnStoppedLeading and returns; it never contends again.
+//
+// Unless the process shuts down (state.beginShutdown), OnStoppedLeading means that this
 // replica held the lease and lost it: it stops the listeners with onStop if they were
 // started and then always calls exit, so that the pod restarts and contends again.
+// During a shutdown, Shutdown has already stopped the listeners and the lease was
+// released (ReleaseOnCancel); OnStoppedLeading then only logs, and the process exits
+// normally.
+//
 // client-go calls OnStartedLeading in a goroutine, so in theory the lease can be lost
-// before that goroutine runs; once OnStoppedLeading ran, OnStartedLeading does not start
-// the listeners anymore. OnNewLeader with another identity on a replica that started its
-// listeners stops them and exits as well: with client-go it normally fires right before
-// OnStoppedLeading, but it runs in its own goroutine, so a report from the standby phase
-// could in theory arrive after this replica started leading. Exiting then restarts the
-// pod instead of leaving a leader with stopped listeners. On a standby replica it does
-// nothing, so that the replica can still take over. exit is called at most once.
-func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(context.Context),
+// before that goroutine runs; once OnStoppedLeading ran (or shutdown began),
+// OnStartedLeading does not start the listeners anymore. OnNewLeader with another identity
+// on a replica that started its listeners stops them and exits as well: with client-go it
+// normally fires right before OnStoppedLeading, but it runs in its own goroutine, so a
+// report from the standby phase could in theory arrive after this replica started
+// leading. Exiting then restarts the pod instead of leaving a leader with stopped
+// listeners. During a shutdown another leader is expected and only logged. On a standby
+// replica it does nothing, so that the replica can still take over. exit is called at
+// most once.
+func leaderCallbacks(identity string, started *atomic.Bool, state *listenerLeadership, onSuccess func(context.Context),
 	onStop, exit func()) leaderelection.LeaderCallbacks {
-	// mu makes "not stopped yet -> started" in OnStartedLeading atomic with respect to
-	// OnStoppedLeading and a foreign OnNewLeader, so that a start is either seen (and
-	// stopped) by them or does not happen.
-	var mu sync.Mutex
-	stopped := false
 	var exitOnce sync.Once
 	exitOnLoss := func() { exitOnce.Do(exit) }
 	return leaderelection.LeaderCallbacks{
 		OnStartedLeading: func(ctx context.Context) {
-			mu.Lock()
-			if stopped {
-				mu.Unlock()
-				klog.Warningf("[Listener EndpointSlices] leader lease already lost, not starting the listeners: %s", identity)
+			state.mu.Lock()
+			if state.stopped {
+				shuttingDown := state.shuttingDown
+				state.mu.Unlock()
+				if shuttingDown {
+					klog.Infof("[Listener EndpointSlices] shutting down, not starting the listeners: %s", identity)
+				} else {
+					klog.Warningf("[Listener EndpointSlices] leader lease already lost, not starting the listeners: %s", identity)
+				}
 				return
 			}
 			started.Store(true)
-			mu.Unlock()
+			state.mu.Unlock()
 			klog.V(6).Infof("[Listener EndpointSlices] leader election got: %s", identity)
 			onSuccess(ctx)
 		},
 		OnStoppedLeading: func() {
-			mu.Lock()
-			stopped = true
-			mu.Unlock()
-			klog.Infof("[Listener EndpointSlices] leader election lost: %s", identity)
+			state.mu.Lock()
+			state.stopped = true
+			shuttingDown := state.shuttingDown
+			state.mu.Unlock()
 			if started.Load() {
 				onStop()
 			}
+			if shuttingDown {
+				klog.Infof("[Listener EndpointSlices] stopped leading for shutdown: %s", identity)
+				return
+			}
+			klog.Infof("[Listener EndpointSlices] leader election lost: %s", identity)
 			klog.Errorf("lost leader lease for endpoint-slice-listener, exiting so the pod restarts and contends again")
 			exitOnLoss()
 		},
@@ -1172,10 +1303,15 @@ func leaderCallbacks(identity string, started *atomic.Bool, onSuccess func(conte
 			if leader == identity || !started.Load() {
 				return
 			}
-			mu.Lock()
-			stopped = true
-			mu.Unlock()
+			state.mu.Lock()
+			state.stopped = true
+			shuttingDown := state.shuttingDown
+			state.mu.Unlock()
 			onStop()
+			if shuttingDown {
+				klog.Infof("[Listener EndpointSlices] %s took over endpoint-slice-listener during shutdown", leader)
+				return
+			}
 			klog.Errorf("another replica (%s) leads endpoint-slice-listener, exiting so the pod restarts and contends again", leader)
 			exitOnLoss()
 		},
@@ -1457,14 +1593,17 @@ func listenerElectionConfig(lock resourcelock.Interface, callbacks leaderelectio
 		RetryPeriod:   listenerRetryPeriod,
 		Callbacks:     callbacks,
 		Name:          listenerLeaseName,
+		// Shutdown cancels the context only after the listeners stopped and their
+		// running jobs returned (or listenerDrainTimeout passed), as ReleaseOnCancel
+		// requires; the lease is then released so that a standby acquires it at once.
+		ReleaseOnCancel: true,
 	}
 }
 
-// leaderElection runs the endpoint-slice-listener election with the lock identity
-// identity.
-func leaderElection(identity string, restConfig *rest.Config, recorder record.EventRecorder,
-	callbacks leaderelection.LeaderCallbacks) {
-	configmapLock, err := resourcelock.NewFromKubeconfig(resourcelock.LeasesResourceLock,
+// newListenerLock returns the Lease lock of the endpoint-slice-listener election with the
+// lock identity identity.
+func newListenerLock(identity string, restConfig *rest.Config, recorder record.EventRecorder) (resourcelock.Interface, error) {
+	lock, err := resourcelock.NewFromKubeconfig(resourcelock.LeasesResourceLock,
 		kubeSystemNamespace,
 		listenerLeaseName,
 		resourcelock.ResourceLockConfig{
@@ -1474,8 +1613,13 @@ func leaderElection(identity string, restConfig *rest.Config, recorder record.Ev
 		restConfig,
 		listenerRenewDeadline)
 	if err != nil {
-		klog.Fatalf("error creating lock: %v", err)
+		return nil, fmt.Errorf("error creating the endpoint-slice-listener lock: %w", err)
 	}
+	return lock, nil
+}
 
-	leaderelection.RunOrDie(context.TODO(), listenerElectionConfig(configmapLock, callbacks))
+// leaderElection runs the endpoint-slice-listener election until ctx is cancelled (see
+// Shutdown) or the lease is lost.
+func leaderElection(ctx context.Context, lock resourcelock.Interface, callbacks leaderelection.LeaderCallbacks) {
+	leaderelection.RunOrDie(ctx, listenerElectionConfig(lock, callbacks))
 }

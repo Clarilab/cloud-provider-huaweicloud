@@ -1068,7 +1068,7 @@ func TestLeaderCallbacks(t *testing.T) {
 			return slices.Clone(calls)
 		}
 		var started atomic.Bool
-		cb := leaderCallbacks(ownIdentity, &started, func(context.Context) { record("start")() }, record("stop"), record("exit"))
+		cb := leaderCallbacks(ownIdentity, &started, &listenerLeadership{}, func(context.Context) { record("start")() }, record("stop"), record("exit"))
 		return &started, get, cb
 	}
 
