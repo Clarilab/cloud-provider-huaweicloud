@@ -17,12 +17,10 @@ limitations under the License.
 package common
 
 import (
+	"context"
 	"errors"
-	"os"
-	"os/signal"
 	"runtime/debug"
 	"sync"
-	"syscall"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -92,6 +90,9 @@ type ExecutePool struct {
 	// done is closed by Stop.
 	done     chan struct{}
 	stopOnce sync.Once
+	// workers counts the running worker goroutines, see Wait. Add is only called by
+	// Start under mu, and Stop closes done under mu, so no Add happens after Stop.
+	workers sync.WaitGroup
 }
 
 func NewExecutePool(size int) *ExecutePool {
@@ -126,7 +127,9 @@ func (w *ExecutePool) Start() {
 
 	for i := 0; i < w.workerNum; i++ {
 		klog.Infof("start goroutine pool handler: %v/%v", i, w.workerNum)
+		w.workers.Add(1)
 		go func() {
+			defer w.workers.Done()
 			for {
 				select {
 				case job := <-w.queueCh:
@@ -151,18 +154,6 @@ func (w *ExecutePool) Start() {
 			}
 		}()
 	}
-
-	go func() {
-		exit := make(chan os.Signal, 1)
-		signal.Notify(exit, os.Interrupt, syscall.SIGTERM)
-		defer signal.Stop(exit)
-		select {
-		case <-exit:
-			w.Stop()
-		case <-stopCh:
-		case <-w.done:
-		}
-	}()
 }
 
 // runJob runs job and recovers a panic, so that one failing job does not crash the
@@ -212,11 +203,34 @@ func (w *ExecutePool) isStopped() bool {
 // wait for or interrupt running jobs; a job that a worker dequeued just before Stop may
 // still start after Stop returned. It may be called several times and on a pool that
 // was never started.
+//
+// The pool does not handle process signals: the owner stops it, e.g. on shutdown, and
+// can then wait for the running jobs with Wait.
 func (w *ExecutePool) Stop() {
+	w.mu.Lock()
 	w.stopOnce.Do(func() {
 		close(w.done)
 	})
+	w.mu.Unlock()
 	w.drain()
+}
+
+// Wait waits until the workers have exited after Stop, i.e. until the jobs that were
+// running (or started in the window described at Stop) have returned, or until ctx is
+// done. It reports whether the workers exited. It must only be called after Stop; it
+// returns at once for a pool that was never started.
+func (w *ExecutePool) Wait(ctx context.Context) bool {
+	exited := make(chan struct{})
+	go func() {
+		w.workers.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // Submit is SubmitWithOnDrop without a drop callback.
