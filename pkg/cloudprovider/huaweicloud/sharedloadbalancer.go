@@ -421,8 +421,8 @@ func (l *SharedLoadBalancer) createHealthMonitor(loadbalancerID, poolID, protoco
 
 	loadbalancer, err := l.sharedELBClient.WaitStatusActive(loadbalancerID)
 	if err != nil {
-		return nil, fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after creating member, "+
-			"current provisioning status %s", loadbalancer.ProvisioningStatus)
+		// loadbalancer is nil if WaitStatusActive could not read it.
+		return nil, loadBalancerNotActiveError("creating health monitor", sharedProvisioningStatus(loadbalancer), err)
 	}
 	return monitor, nil
 }

@@ -847,8 +847,8 @@ func (d *DedicatedLoadBalancer) createHealthMonitor(loadbalancerID, poolID, prot
 
 	loadbalancer, err := d.dedicatedELBClient.WaitStatusActive(loadbalancerID)
 	if err != nil {
-		return nil, fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after creating member, "+
-			"current provisioning status %s", loadbalancer.ProvisioningStatus)
+		// loadbalancer is nil if WaitStatusActive could not read it.
+		return nil, loadBalancerNotActiveError("creating health monitor", dedicatedProvisioningStatus(loadbalancer), err)
 	}
 	return monitor, nil
 }
