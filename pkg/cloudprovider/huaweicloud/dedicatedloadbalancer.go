@@ -603,13 +603,21 @@ func (d *DedicatedLoadBalancer) addMember(service *v1.Service, loadbalancer *elb
 		return fmt.Errorf("error creating DedicatedLoadBalancer pool member for node: %s, %v", node.Name, err)
 	}
 
-	loadbalancer, err = d.dedicatedELBClient.WaitStatusActive(loadbalancer.Id)
+	active, err := d.dedicatedELBClient.WaitStatusActive(loadbalancer.Id)
 	if err != nil {
-		return fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after adding members, "+
-			"current status %s", loadbalancer.ProvisioningStatus)
+		return loadBalancerNotActiveError("adding member "+address, dedicatedProvisioningStatus(active), err)
 	}
 
 	return nil
+}
+
+// dedicatedProvisioningStatus returns the provisioning status of loadbalancer, or "" if
+// it is nil (WaitStatusActive returns nil if the load balancer could not be read).
+func dedicatedProvisioningStatus(loadbalancer *elbmodel.LoadBalancer) string {
+	if loadbalancer == nil {
+		return ""
+	}
+	return loadbalancer.ProvisioningStatus
 }
 
 func (d *DedicatedLoadBalancer) getMemberIP(service *v1.Service, node *v1.Node, pod v1.Pod, svcPort v1.ServicePort) (string, int32, error) {
@@ -718,8 +726,7 @@ func (d *DedicatedLoadBalancer) deleteMember(elbID string, poolID string, member
 	}
 	loadbalancer, err := d.dedicatedELBClient.WaitStatusActive(elbID)
 	if err != nil {
-		return fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after creating member, "+
-			"current provisioning status %s", loadbalancer.ProvisioningStatus)
+		return loadBalancerNotActiveError("deleting member "+member.Address, dedicatedProvisioningStatus(loadbalancer), err)
 	}
 	return nil
 }
@@ -871,14 +878,14 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 		return err
 	}
 
-	for _, port := range service.Spec.Ports {
+	return forEachServicePort(service.Spec.Ports, func(port v1.ServicePort) error {
 		listener := d.filterListenerByPort(listeners, service, port)
 		if listener == nil {
 			return status.Errorf(codes.Unavailable, "error, can not find a listener matching %s:%v",
 				port.Protocol, port.Port)
 		}
 
-		err := updatePortBackends(ctx, service, nodes, portBackendSteps[*elbmodel.Pool]{
+		return updatePortBackends(ctx, service, nodes, portBackendSteps[*elbmodel.Pool]{
 			getPool:    func() (*elbmodel.Pool, error) { return d.getPool(loadbalancer.Id, listener.Id) },
 			createPool: func() (*elbmodel.Pool, error) { return d.createPool(listener, service) },
 			syncMembers: func(pool *elbmodel.Pool) error {
@@ -888,11 +895,7 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 				return d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node)
 			},
 		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 func (d *DedicatedLoadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error {
