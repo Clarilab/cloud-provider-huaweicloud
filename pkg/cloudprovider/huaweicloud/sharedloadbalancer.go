@@ -931,26 +931,66 @@ func (l *SharedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName
 				port.Protocol, port.Port)
 		}
 
-		// query pool or create pool
-		pool, err := l.getPool(loadbalancer.Id, listener.Id)
-		if err != nil && common.IsNotFound(err) {
-			pool, err = l.createPool(listener, service)
-		}
+		err := updatePortBackends(ctx, service, nodes, portBackendSteps[*elbmodel.PoolResp]{
+			getPool:    func() (*elbmodel.PoolResp, error) { return l.getPool(loadbalancer.Id, listener.Id) },
+			createPool: func() (*elbmodel.PoolResp, error) { return l.createPool(listener, service) },
+			syncMembers: func(pool *elbmodel.PoolResp) error {
+				return l.addOrRemoveMembers(loadbalancer, service, pool, port, nodes)
+			},
+			ensureHealthCheck: func(pool *elbmodel.PoolResp, node *v1.Node) error {
+				return l.ensureHealthCheck(loadbalancer.Id, pool, port, service, node)
+			},
+		})
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
 
-		// add new members and remove the obsolete members.
-		if err = l.addOrRemoveMembers(loadbalancer, service, pool, port, nodes); err != nil {
-			return err
-		}
+// portBackendSteps are the cloud operations of UpdateLoadBalancer for one Service port,
+// for a pool type P of the shared or dedicated ELB SDK.
+type portBackendSteps[P any] struct {
+	getPool           func() (P, error)
+	createPool        func() (P, error)
+	syncMembers       func(pool P) error
+	ensureHealthCheck func(pool P, node *v1.Node) error
+}
 
-		// add or remove health monitor
-		if node, ok := healthCheckNode(service, nodes); ok {
-			if err = l.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
-				return err
-			}
-		}
+// updatePortBackends runs the UpdateLoadBalancer steps for one Service port: it gets
+// (or creates) the listener's pool, adds and removes its members, and creates, updates
+// or deletes its health monitor.
+//
+// With backendsOnly(ctx) (the listener, for Services managed by the service controller)
+// it only syncs the members of an existing pool: a missing pool is returned as the
+// NotFound error of getPool instead of being created, and the health monitor is left
+// alone, because the service controller's EnsureLoadBalancer creates both and may run at
+// the same time in another pod.
+func updatePortBackends[P any](ctx context.Context, service *v1.Service, nodes []*v1.Node, steps portBackendSteps[P]) error {
+	only := backendsOnly(ctx)
+
+	// query pool or create pool
+	pool, err := steps.getPool()
+	if err != nil && common.IsNotFound(err) && !only {
+		pool, err = steps.createPool()
+	}
+	if err != nil {
+		return err
+	}
+
+	// add new members and remove the obsolete members.
+	if err = steps.syncMembers(pool); err != nil {
+		return err
+	}
+
+	if only {
+		klog.V(4).Infof("UpdateLoadBalancer: backends only for service %s/%s, the health check is left to the "+
+			"service controller", service.Namespace, service.Name)
+		return nil
+	}
+	// add or remove health monitor
+	if node, ok := healthCheckNode(service, nodes); ok {
+		return steps.ensureHealthCheck(pool, node)
 	}
 	return nil
 }

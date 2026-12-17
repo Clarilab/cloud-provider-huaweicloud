@@ -36,6 +36,7 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper"
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/utils/mutexkv"
 )
@@ -74,11 +75,13 @@ type fakeLoadBalancerReconciler struct {
 	recreateFresh *v1.Service
 	recreateErr   error
 
-	calls     []string
-	nodes     []*v1.Node  // passed to UpdateLoadBalancer
-	recreated *v1.Service // passed to recreateLoadBalancer
-	deleted   *v1.Service // passed to EnsureLoadBalancerDeleted
-	patched   *v1.Service // passed to updateService
+	calls []string
+	// updateBackendsOnly is backendsOnly of the context passed to UpdateLoadBalancer.
+	updateBackendsOnly bool
+	nodes              []*v1.Node  // passed to UpdateLoadBalancer
+	recreated          *v1.Service // passed to recreateLoadBalancer
+	deleted            *v1.Service // passed to EnsureLoadBalancerDeleted
+	patched            *v1.Service // passed to updateService
 }
 
 func (f *fakeLoadBalancerReconciler) isSupportedSvc(*v1.Service) bool { return true }
@@ -98,9 +101,10 @@ func (f *fakeLoadBalancerReconciler) recreateLoadBalancer(_ context.Context, _ s
 	return f.recreateFresh, testLBStatus, nil
 }
 
-func (f *fakeLoadBalancerReconciler) UpdateLoadBalancer(_ context.Context, _ string, _ *v1.Service, nodes []*v1.Node) error {
+func (f *fakeLoadBalancerReconciler) UpdateLoadBalancer(ctx context.Context, _ string, _ *v1.Service, nodes []*v1.Node) error {
 	f.calls = append(f.calls, "UpdateLoadBalancer")
 	f.nodes = nodes
+	f.updateBackendsOnly = backendsOnly(ctx)
 	return f.updateErr
 }
 
@@ -841,5 +845,149 @@ func TestListPodsBySelectorRejectsEmptySelector(t *testing.T) {
 		if _, err := b.listPodsBySelector(context.Background(), testNamespace, selector); err == nil {
 			t.Errorf("listPodsBySelector(%#v) listed pods, want an error", selector)
 		}
+	}
+}
+
+func TestReconcileUpdatesBackendsOnlyForServiceControllerServices(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *v1.Service
+		want    bool
+	}{
+		// The service controller creates the pools and health monitors of Services
+		// without a class; the listener only syncs their members.
+		{name: "without class", service: newTestReconcileService(testUID, "1", false), want: true},
+		{name: "with our class", service: withTestLBClass(newTestReconcileService(testUID, "1", false)), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := newTestKubeClient(t, func(*http.Request) (int, interface{}) {
+				return http.StatusOK, &v1.NodeList{
+					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+					Items:    []v1.Node{newTestNode("example-node-1", nil)},
+				}
+			})
+			lb := &fakeLoadBalancerReconciler{}
+			reconcileServiceLoadBalancer(context.Background(), lb, kubeClient, "example-cluster", tt.service, false)
+			if !slices.Contains(lb.calls, "UpdateLoadBalancer") {
+				t.Fatalf("calls = %q, want UpdateLoadBalancer", lb.calls)
+			}
+			if lb.updateBackendsOnly != tt.want {
+				t.Errorf("UpdateLoadBalancer() backendsOnly(ctx) = %v, want %v", lb.updateBackendsOnly, tt.want)
+			}
+		})
+	}
+}
+
+func TestBackendsOnlyContext(t *testing.T) {
+	ctx := context.Background()
+	if backendsOnly(ctx) {
+		t.Error("backendsOnly(context.Background()) = true, want false")
+	}
+	if !backendsOnly(withBackendsOnly(ctx)) {
+		t.Error("backendsOnly(withBackendsOnly(ctx)) = false, want true")
+	}
+}
+
+// fakeTestPool is the pool type of the updatePortBackends tests.
+type fakeTestPool struct{ id string }
+
+func TestUpdatePortBackends(t *testing.T) {
+	svc := newTestLBService(testNamespace, testName)
+	node := newTestNode("example-node-1", nil)
+	nodes := []*v1.Node{&node}
+	poolNotFound := status.Error(codes.NotFound, "example: not found pool matched ListenerId")
+	otherErr := errors.New("example: internal error")
+
+	tests := []struct {
+		name         string
+		backendsOnly bool
+		getPoolErr   error
+		nodes        []*v1.Node
+		want         []string
+		wantErr      error
+	}{
+		{
+			name:  "existing pool",
+			nodes: nodes,
+			want:  []string{"getPool", "syncMembers existing", "ensureHealthCheck existing example-node-1"},
+		},
+		{
+			name: "missing pool is created", getPoolErr: poolNotFound, nodes: nodes,
+			want: []string{"getPool", "createPool", "syncMembers created", "ensureHealthCheck created example-node-1"},
+		},
+		{
+			name: "no nodes skip the health check", nodes: nil,
+			want: []string{"getPool", "syncMembers existing"},
+		},
+		{
+			name: "pool lookup error", getPoolErr: otherErr, nodes: nodes,
+			want: []string{"getPool"}, wantErr: otherErr,
+		},
+		{
+			name: "backends only: existing pool syncs members, no health check", backendsOnly: true, nodes: nodes,
+			want: []string{"getPool", "syncMembers existing"},
+		},
+		{
+			// The service controller creates the pool; the NotFound error makes the
+			// listener leave it to the service controller.
+			name: "backends only: missing pool is not created", backendsOnly: true, getPoolErr: poolNotFound, nodes: nodes,
+			want: []string{"getPool"}, wantErr: poolNotFound,
+		},
+		{
+			name: "backends only: pool lookup error", backendsOnly: true, getPoolErr: otherErr, nodes: nodes,
+			want: []string{"getPool"}, wantErr: otherErr,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := []string{}
+			steps := portBackendSteps[*fakeTestPool]{
+				getPool: func() (*fakeTestPool, error) {
+					calls = append(calls, "getPool")
+					if tt.getPoolErr != nil {
+						return nil, tt.getPoolErr
+					}
+					return &fakeTestPool{id: "existing"}, nil
+				},
+				createPool: func() (*fakeTestPool, error) {
+					calls = append(calls, "createPool")
+					return &fakeTestPool{id: "created"}, nil
+				},
+				syncMembers: func(pool *fakeTestPool) error {
+					calls = append(calls, "syncMembers "+pool.id)
+					return nil
+				},
+				ensureHealthCheck: func(pool *fakeTestPool, node *v1.Node) error {
+					calls = append(calls, "ensureHealthCheck "+pool.id+" "+node.Name)
+					return nil
+				},
+			}
+			ctx := context.Background()
+			if tt.backendsOnly {
+				ctx = withBackendsOnly(ctx)
+			}
+
+			err := updatePortBackends(ctx, svc, tt.nodes, steps)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("updatePortBackends() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == poolNotFound && !common.IsNotFound(err) {
+				t.Errorf("updatePortBackends() error %v is not NotFound, the listener would not leave it to the service controller", err)
+			}
+			if !slices.Equal(calls, tt.want) {
+				t.Errorf("calls = %q, want %q", calls, tt.want)
+			}
+		})
+	}
+}
+
+func TestNATUpdateLoadBalancerBackendsOnly(t *testing.T) {
+	// The NAT provider has no cloud config here: in backends-only mode it must return
+	// before building its NAT client or touching any DNAT rule.
+	nat := &NATCloud{}
+	svc := newTestLBService(testNamespace, testName)
+	if err := nat.UpdateLoadBalancer(withBackendsOnly(context.Background()), "example-cluster", svc, nil); err != nil {
+		t.Errorf("UpdateLoadBalancer() in backends-only mode error = %v, want nil", err)
 	}
 }

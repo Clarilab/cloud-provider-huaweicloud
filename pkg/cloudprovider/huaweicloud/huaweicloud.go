@@ -1237,6 +1237,25 @@ func managedByServiceController(service *v1.Service) bool {
 	return service.Spec.LoadBalancerClass == nil
 }
 
+// backendsOnlyKey is the context key of withBackendsOnly.
+type backendsOnlyKey struct{}
+
+// withBackendsOnly returns a context that makes UpdateLoadBalancer only sync the backends
+// (members) of existing pools: it does not create missing pools, does not create, update
+// or delete health monitors, and the NAT provider does not touch DNAT rules. The listener
+// uses it for Services whose load balancer the service controller manages (see
+// managedByServiceController), because the service controller's EnsureLoadBalancer may
+// create these sub-resources at the same time from another pod.
+func withBackendsOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backendsOnlyKey{}, true)
+}
+
+// backendsOnly reports whether ctx was returned by withBackendsOnly.
+func backendsOnly(ctx context.Context) bool {
+	only, ok := ctx.Value(backendsOnlyKey{}).(bool)
+	return ok && only
+}
+
 // nolint: revive // isDelete is the flag of the listeners' handle(service, isDelete) callback.
 func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler, kubeClient corev1.CoreV1Interface,
 	clusterName string, service *v1.Service, isDelete bool) {
@@ -1288,7 +1307,11 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	lb.sendEvent("UpdateLoadBalancer", "Service or EndpointSlices changed, start updating", service)
 
-	err = lb.UpdateLoadBalancer(ctx, clusterName, service, nodes)
+	updateCtx := ctx
+	if managedByServiceController(service) {
+		updateCtx = withBackendsOnly(ctx)
+	}
+	err = lb.UpdateLoadBalancer(updateCtx, clusterName, service, nodes)
 	if err == nil {
 		lbStatus, exists, err := lb.GetLoadBalancer(ctx, clusterName, service)
 		if err != nil || !exists {

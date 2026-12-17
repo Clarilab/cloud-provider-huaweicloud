@@ -894,25 +894,18 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 				port.Protocol, port.Port)
 		}
 
-		// query pool or create pool
-		pool, err := d.getPool(loadbalancer.Id, listener.Id)
-		if err != nil && common.IsNotFound(err) {
-			pool, err = d.createPool(listener, service)
-		}
+		err := updatePortBackends(ctx, service, nodes, portBackendSteps[*elbmodel.Pool]{
+			getPool:    func() (*elbmodel.Pool, error) { return d.getPool(loadbalancer.Id, listener.Id) },
+			createPool: func() (*elbmodel.Pool, error) { return d.createPool(listener, service) },
+			syncMembers: func(pool *elbmodel.Pool) error {
+				return d.addOrRemoveMembers(loadbalancer, service, pool, port, nodes)
+			},
+			ensureHealthCheck: func(pool *elbmodel.Pool, node *v1.Node) error {
+				return d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node)
+			},
+		})
 		if err != nil {
 			return err
-		}
-
-		// add new members and remove the obsolete members.
-		if err = d.addOrRemoveMembers(loadbalancer, service, pool, port, nodes); err != nil {
-			return err
-		}
-
-		// add or remove health monitor
-		if node, ok := healthCheckNode(service, nodes); ok {
-			if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
