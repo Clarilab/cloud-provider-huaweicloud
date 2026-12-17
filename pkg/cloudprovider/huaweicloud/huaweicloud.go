@@ -1228,11 +1228,18 @@ func (h *CloudProvider) reconcileServiceLoadBalancer(clusterName string, service
 // every LoadBalancer Service without spec.loadBalancerClass (wantsLoadBalancer in
 // k8s.io/cloud-provider/controllers/service) and ignores the others.
 //
-// For those Services the EndpointSlice/Services listener only updates the backends. It must
-// not create or delete the load balancer as well: the service controller and the listener
-// have separate leader elections, so they may run in different pods, where the per-service
-// lock does not serialize them. Both found no ELB for a new Service and each created one,
-// leaving two ELBs with the same name that no later reconcile could resolve.
+// For those Services the EndpointSlice listener only updates the backends (the members of
+// existing pools, see withBackendsOnly). It must not create or delete the load balancer as
+// well: the service controller and the listener have separate leader elections, so they
+// may run in different pods, where the per-service lock does not serialize them. Both
+// found no ELB for a new Service and each created one, leaving two ELBs with the same name
+// that no later reconcile could resolve.
+//
+// Behaviour change: if the ELB, a listener or a pool of such a Service is deleted outside
+// Kubernetes, the listener no longer recreates it. The service controller does on its
+// next sync of the Service (a change of the Service, a CCM restart or a change of the
+// service controller's leader); until then the listener only logs that it is left to the
+// service controller.
 func managedByServiceController(service *v1.Service) bool {
 	return service.Spec.LoadBalancerClass == nil
 }
@@ -1267,6 +1274,8 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 	}
 
 	if isDelete {
+		// Second layer: the Services informer's delete handler already ignores Services
+		// without a loadBalancerClass, so this only guards other callers.
 		if managedByServiceController(service) {
 			klog.V(4).Infof("load balancer of service %s/%s is deleted by the service controller",
 				service.Namespace, service.Name)
@@ -1326,8 +1335,9 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 	if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
 		if managedByServiceController(service) {
 			// The service controller creates the load balancer and its listeners (e.g. for a
-			// new Service or a new port); the next EndpointSlice or Service event updates the
-			// backends once they exist.
+			// new Service or a new port); the next EndpointSlice event updates the backends
+			// once they exist. Service events do not reach the listener for these Services:
+			// the Services informer handlers ignore Services without a loadBalancerClass.
 			klog.Infof("load balancer of service %s/%s not found or incomplete, left to the service controller: %s",
 				service.Namespace, service.Name, err)
 			return
