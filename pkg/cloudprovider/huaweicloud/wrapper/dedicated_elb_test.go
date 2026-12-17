@@ -41,11 +41,13 @@ const (
 
 // fakeMemberServer serves the ELB v3 member list API for a pool with total members:
 // it honours limit and marker unless ignoreMarker is set, and only returns
-// page_info.next_marker if withNextMarker is set.
+// page_info.next_marker if withNextMarker is set. If nextMarkers is set, the n-th
+// response returns nextMarkers[n % len(nextMarkers)] as next_marker instead.
 type fakeMemberServer struct {
 	total          int
 	ignoreMarker   bool
 	withNextMarker bool
+	nextMarkers    []string
 
 	mu       sync.Mutex
 	requests []string // "limit=<limit> marker=<marker>"
@@ -63,6 +65,7 @@ func (f *fakeMemberServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f.mu.Lock()
 	f.requests = append(f.requests, "limit="+q.Get("limit")+" marker="+q.Get("marker"))
+	n := len(f.requests) - 1
 	f.mu.Unlock()
 
 	limit, err := strconv.Atoi(q.Get("limit"))
@@ -91,6 +94,9 @@ func (f *fakeMemberServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pageInfo := map[string]interface{}{"current_count": len(members)}
 	if f.withNextMarker && len(members) > 0 {
 		pageInfo["next_marker"] = members[len(members)-1]["id"]
+	}
+	if len(f.nextMarkers) > 0 {
+		pageInfo["next_marker"] = f.nextMarkers[n%len(f.nextMarkers)]
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -138,6 +144,7 @@ func TestListAllMembers(t *testing.T) {
 		limit          *int32
 		withNextMarker bool
 		ignoreMarker   bool
+		nextMarkers    []string
 		wantRequests   []string
 		wantErr        bool
 	}{
@@ -174,10 +181,18 @@ func TestListAllMembers(t *testing.T) {
 			name: "server ignoring the marker is an error, not a loop", total: 4, limit: int32p(2),
 			withNextMarker: true, ignoreMarker: true, wantRequests: pageRequests("2", 1), wantErr: true,
 		},
+		{
+			// next_marker alternates A, B, A, B: the third page would repeat marker A.
+			name: "alternating markers are an error, not a loop", total: 4, limit: int32p(2), ignoreMarker: true,
+			nextMarkers:  []string{testMemberID(0), testMemberID(1)},
+			wantRequests: pageRequests("2", 0, 1), wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeMemberServer{total: tt.total, withNextMarker: tt.withNextMarker, ignoreMarker: tt.ignoreMarker}
+			fake := &fakeMemberServer{
+				total: tt.total, withNextMarker: tt.withNextMarker, ignoreMarker: tt.ignoreMarker, nextMarkers: tt.nextMarkers,
+			}
 			srv := httptest.NewServer(fake)
 			defer srv.Close()
 

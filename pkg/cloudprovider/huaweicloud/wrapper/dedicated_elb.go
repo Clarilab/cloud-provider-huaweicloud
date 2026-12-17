@@ -375,7 +375,9 @@ const maxMembersPageSize int32 = 2000
 // listAllMembers lists all members of the pool of req page by page. Per the ELB v3 API,
 // marker is the ID of the last member of the previous page (returned as
 // page_info.next_marker) and must be used together with limit; a page with fewer than
-// limit members is the last one. req is not modified.
+// limit members is the last one. A marker that was already used (e.g. a server that does
+// not advance or alternates between markers) is an error instead of an endless loop.
+// req is not modified.
 func listAllMembers(c *elb.ElbClient, req *model.ListMembersRequest) ([]model.Member, error) {
 	pageReq := *req
 	limit := maxMembersPageSize
@@ -385,6 +387,7 @@ func listAllMembers(c *elb.ElbClient, req *model.ListMembersRequest) ([]model.Me
 	pageReq.Limit = &limit
 
 	var all []model.Member
+	seenMarkers := map[string]bool{}
 	for {
 		var rsp *model.ListMembersResponse
 		err := commonWrapper(func() (interface{}, error) {
@@ -407,9 +410,10 @@ func listAllMembers(c *elb.ElbClient, req *model.ListMembersRequest) ([]model.Me
 		if rsp.PageInfo != nil && rsp.PageInfo.NextMarker != nil && *rsp.PageInfo.NextMarker != "" {
 			next = *rsp.PageInfo.NextMarker
 		}
-		if pageReq.Marker != nil && *pageReq.Marker == next {
+		if seenMarkers[next] {
 			return nil, fmt.Errorf("listing members of pool %s: pagination marker %s did not advance", req.PoolId, next)
 		}
+		seenMarkers[next] = true
 		pageReq.Marker = &next
 	}
 }
