@@ -49,14 +49,15 @@ import (
 
 // shutdownTimeout is the hard deadline of the graceful shutdown triggered by
 // SIGTERM/SIGINT: the cloud provider must drain and release its leases within it,
-// after which the process exits even if the drain is not finished. It is well below
-// the 30s the kubelet waits before it SIGKILLs the pod.
-const shutdownTimeout = 20 * time.Second
+// after which the process exits even if the drain is not finished. Together with
+// klog.FlushAndExit's flush timeout it stays below the 30s the kubelet waits before it
+// SIGKILLs the pod.
+const shutdownTimeout = 15 * time.Second
 
-// currentCloud holds the cloud provider returned by cloudInitializer, so that the
-// shutdown handler can drain it. cloudInitializer stores the pointer only after the
-// provider is fully constructed; the atomic store/load orders that construction
-// before the shutdown goroutine reads the provider.
+// currentCloud holds the cloud provider created by cloudInitializer, so that the
+// shutdown handler can drain it. cloudInitializer stores it as soon as
+// InitCloudProvider returned it, i.e. fully constructed; the atomic store/load orders
+// that construction before the shutdown goroutine reads the provider.
 var currentCloud atomic.Pointer[cloudprovider.Interface]
 
 func main() {
@@ -162,6 +163,10 @@ func cloudInitializer(cfg *config.CompletedConfig) cloudprovider.Interface {
 	if cloud == nil {
 		klog.Fatalf("Cloud provider is nil")
 	}
+	// Hand the provider to the shutdown handler right away: its listener election may
+	// already hold the lease, which Shutdown releases. The remaining window (inside the
+	// provider's constructor) only costs a slower failover.
+	currentCloud.Store(&cloud)
 
 	if !cloud.HasClusterID() {
 		if cfg.ComponentConfig.KubeCloudShared.AllowUntaggedCloud {
@@ -172,9 +177,6 @@ func cloudInitializer(cfg *config.CompletedConfig) cloudprovider.Interface {
 				"This check can be bypassed by setting the allow-untagged-cloud option")
 		}
 	}
-	// Only hand the provider to the shutdown handler once it is fully constructed;
-	// see currentCloud.
-	currentCloud.Store(&cloud)
 	return cloud
 }
 

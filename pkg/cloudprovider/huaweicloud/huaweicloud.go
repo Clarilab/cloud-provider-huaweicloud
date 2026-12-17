@@ -801,16 +801,54 @@ func (e *LoadBalancerServiceListener) stopListenerSlice() {
 	})
 }
 
+// listenerRetryInterval is how long the EndpointSlice listener waits before it retries
+// starting.
+var listenerRetryInterval = 5 * time.Second
+
+// isClosed reports whether ch is closed.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// sleepUnlessClosed waits for d or until ch is closed and reports whether ch is closed.
+func sleepUnlessClosed(ch <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 // nolint: revive
 func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Service, bool)) {
+	// A shutdown (or lease loss) can stop the listener between OnStartedLeading and this
+	// call, or while it retries below: then nothing is started anymore.
+	if isClosed(e.stopChannel) {
+		klog.Info("EndpointSlice and Services listener already stopped, not starting it")
+		return
+	}
 	klog.Infof("starting EndpointSlice and Services listener")
 	e.goroutinePool.Start()
 
 	for {
+		if isClosed(e.stopChannel) {
+			klog.Info("EndpointSlice and Services listener stopped while starting")
+			return
+		}
 		discoveryClient, err := discoveryclient.NewForConfig(e.restConfig)
 		if err != nil {
 			klog.Errorf("failed to create discovery client, try again later, error: %s", err)
-			time.Sleep(5 * time.Second)
+			if sleepUnlessClosed(e.stopChannel, listenerRetryInterval) {
+				return
+			}
 			continue
 		}
 
@@ -819,7 +857,9 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		_, err = discoveryClient.EndpointSlices(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{Limit: 1})
 		if err != nil {
 			klog.Errorf("failed to query a list of EndpointSlices, try again later, error: %s", err)
-			time.Sleep(5 * time.Second)
+			if sleepUnlessClosed(e.stopChannel, listenerRetryInterval) {
+				return
+			}
 			continue
 		}
 
@@ -833,7 +873,9 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		_, err = endpointSliceInformer.AddEventHandler(e.sliceEventHandlers(handle))
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
-			time.Sleep(5 * time.Second)
+			if sleepUnlessClosed(e.stopChannel, listenerRetryInterval) {
+				return
+			}
 			continue
 		}
 		go endpointSliceInformer.Run(e.stopChannel)
@@ -885,7 +927,9 @@ func (e *LoadBalancerServiceListener) startEndpointListener(handle func(*v1.Serv
 		})
 		if err != nil {
 			klog.Errorf("failed to start EventHandler, try again later, error: %s", err)
-			time.Sleep(5 * time.Second)
+			if sleepUnlessClosed(e.stopChannel, listenerRetryInterval) {
+				return
+			}
 			continue
 		}
 		go serviceInformer.Run(e.stopChannel)
@@ -1593,9 +1637,14 @@ func listenerElectionConfig(lock resourcelock.Interface, callbacks leaderelectio
 		RetryPeriod:   listenerRetryPeriod,
 		Callbacks:     callbacks,
 		Name:          listenerLeaseName,
-		// Shutdown cancels the context only after the listeners stopped and their
-		// running jobs returned (or listenerDrainTimeout passed), as ReleaseOnCancel
-		// requires; the lease is then released so that a standby acquires it at once.
+		// Shutdown cancels the context only after the listeners were stopped and the
+		// load balancer jobs of the pool returned, or listenerDrainTimeout passed: a
+		// job running longer, or a security group Node handler that is running in its
+		// informer (they call ECS directly, not through the pool), can still finish
+		// after the release until the process exits right after. The new leader's
+		// initial lists reconcile all Services and Nodes again. The lease is released
+		// so that a standby acquires it within about its RetryPeriod (with jitter up to
+		// 1.2 * RetryPeriod more) instead of after LeaseDuration.
 		ReleaseOnCancel: true,
 	}
 }

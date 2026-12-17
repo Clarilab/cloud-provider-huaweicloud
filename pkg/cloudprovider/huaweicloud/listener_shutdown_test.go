@@ -18,14 +18,18 @@ package huaweicloud
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/utils/ptr"
@@ -81,12 +85,22 @@ func startShutdownHarness(t *testing.T, client kubernetes.Interface, drainTimeou
 
 func (h *shutdownHarness) holder(t *testing.T) string {
 	t.Helper()
-	lease, err := h.client.CoordinationV1().Leases(kubeSystemNamespace).Get(context.Background(),
-		listenerLeaseName, metav1.GetOptions{})
+	holder, err := h.leaseHolder()
 	if err != nil {
 		t.Fatalf("get lease: %v", err)
 	}
-	return ptr.Deref(lease.Spec.HolderIdentity, "")
+	return holder
+}
+
+// leaseHolder returns the lease holder without a *testing.T, for use outside the test
+// goroutine (t.Fatalf must not be called from other goroutines).
+func (h *shutdownHarness) leaseHolder() (string, error) {
+	lease, err := h.client.CoordinationV1().Leases(kubeSystemNamespace).Get(context.Background(),
+		listenerLeaseName, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return ptr.Deref(lease.Spec.HolderIdentity, ""), nil
 }
 
 func waitUntil(t *testing.T, what string, cond func() bool) {
@@ -205,11 +219,16 @@ func TestListenerShutdownWaitsForRunningJobs(t *testing.T) {
 	// The lease must only be released after the running job returned, so that this
 	// replica no longer calls the ELB API when the next leader starts.
 	var holderWhenJobEnded atomic.Value
+	var holderErr atomic.Value
 	running := make(chan struct{})
 	if !h.pool.Submit(func() {
 		close(running)
 		time.Sleep(300 * time.Millisecond)
-		holderWhenJobEnded.Store(h.holder(t))
+		holder, err := h.leaseHolder()
+		if err != nil {
+			holderErr.Store(err)
+		}
+		holderWhenJobEnded.Store(holder)
 	}) {
 		t.Fatal("submit failed")
 	}
@@ -219,6 +238,9 @@ func TestListenerShutdownWaitsForRunningJobs(t *testing.T) {
 	defer cancel()
 	if err := h.runtime.shutdown(ctx); err != nil {
 		t.Fatalf("shutdown: %v", err)
+	}
+	if err, _ := holderErr.Load().(error); err != nil {
+		t.Fatalf("get lease in the running job: %v", err)
 	}
 	if got, _ := holderWhenJobEnded.Load().(string); got != shutdownTestIdentity {
 		t.Errorf("lease holder when the running job ended = %q, want still %q (released only after the drain)",
@@ -294,4 +316,82 @@ func TestLeaderCallbacksDuringShutdown(t *testing.T) {
 			t.Errorf("exits/stops = %d/%d, want 1/1", r.exits.Load(), r.stops.Load())
 		}
 	})
+}
+
+// apiRequestCounter is a loopback API server that answers every request with 500 and
+// counts the requests.
+func apiRequestCounter(t *testing.T) (*rest.Config, *atomic.Int32) {
+	t.Helper()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "synthetic failure", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	return &rest.Config{Host: srv.URL}, &requests
+}
+
+func TestEndpointListenerDoesNotStartAfterStop(t *testing.T) {
+	restConfig, requests := apiRequestCounter(t)
+	pool := common.NewExecutePool(1)
+	e := &LoadBalancerServiceListener{
+		Basic:         Basic{restConfig: restConfig},
+		stopChannel:   make(chan struct{}),
+		goroutinePool: pool,
+	}
+	// Shutdown stops the listeners between OnStartedLeading and onSuccess.
+	e.stopListenerSlice()
+	pool.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.startEndpointListener(func(*v1.Service, bool) { t.Error("handle called") })
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startEndpointListener did not return for a stopped listener")
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("API requests = %d, want 0 for a stopped listener", n)
+	}
+	if pool.Submit(func() {}) {
+		t.Error("pool accepts jobs, want it to stay stopped")
+	}
+}
+
+func TestEndpointListenerStopsWhileRetrying(t *testing.T) {
+	restConfig, requests := apiRequestCounter(t)
+	e := &LoadBalancerServiceListener{
+		Basic:         Basic{restConfig: restConfig},
+		stopChannel:   make(chan struct{}),
+		goroutinePool: common.NewExecutePool(1),
+	}
+	t.Cleanup(e.goroutinePool.Stop)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.startEndpointListener(func(*v1.Service, bool) {})
+	}()
+	// The EndpointSlice list fails, so the listener waits listenerRetryInterval (5s).
+	waitUntil(t, "the first API request", func() bool { return requests.Load() > 0 })
+	start := time.Now()
+	e.stopListenerSlice()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startEndpointListener kept retrying after the stop")
+	}
+	if elapsed := time.Since(start); elapsed >= listenerRetryInterval {
+		t.Errorf("returned after %s, want before the %s retry interval", elapsed, listenerRetryInterval)
+	}
+}
+
+func TestSecurityGroupListenerDoesNotStartAfterStop(t *testing.T) {
+	// kubeClient is nil: starting the informer would panic.
+	s := &SecurityGroupListener{securityGroupID: "sg-example", stopChannel: make(chan struct{})}
+	s.stopSecurityGroupListener()
+	s.startSecurityGroupListener()
 }
