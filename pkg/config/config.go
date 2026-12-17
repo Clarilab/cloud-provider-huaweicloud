@@ -58,31 +58,43 @@ type AuthOptions struct {
 	NodeLookupMode  string `gcfg:"node-lookup-mode"`
 }
 
-func (a *AuthOptions) GetCredentials() *basic.Credentials {
+// GetCredentials builds the AK/SK credentials. It returns an error instead of
+// panicking when the SDK cannot build them.
+func (a *AuthOptions) GetCredentials() (*basic.Credentials, error) {
 	return basic.NewCredentialsBuilder().
 		WithAk(a.AccessKey).
 		WithSk(a.SecretKey).
 		WithProjectId(a.ProjectID).
-		Build()
+		SafeBuild()
 }
 
-func (a *AuthOptions) GetHcClient(catalogName string) *core.HcHttpClient {
+// GetHcClient builds an SDK HTTP client for the given service catalog
+// (e.g. "ecs", "elb", "vpc"). It returns an error instead of panicking when
+// the SDK cannot build the client.
+func (a *AuthOptions) GetHcClient(catalogName string) (*core.HcHttpClient, error) {
 	cloud := "myhuaweicloud.com"
 	if strings.TrimSpace(a.Cloud) != "" {
 		cloud = strings.TrimSpace(a.Cloud)
 	}
 	r := region.NewRegion(a.Region, fmt.Sprintf("https://%s.%s.%s", catalogName, a.Region, cloud))
 
-	client := core.NewHcHttpClientBuilder().
-		WithRegion(r).
-		WithCredential(a.GetCredentials()).
-		WithHttpConfig(newHTTPConfig(a.Insecure)).
-		Build()
+	credentials, err := a.GetCredentials()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build credentials for %s: %w", catalogName, err)
+	}
 
-	client.PreInvoke(map[string]string{
+	client, err := core.NewHcHttpClientBuilder().
+		WithRegion(r).
+		WithCredential(credentials).
+		WithHttpConfig(newHTTPConfig(a.Insecure)).
+		SafeBuild()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build %s client: %w", catalogName, err)
+	}
+
+	return client.WithExtraHeaders(map[string]string{
 		"User-Agent": "huaweicloud-kubernetes-ccm",
-	})
-	return client
+	}), nil
 }
 
 func newHTTPConfig(insecure string) *sdkconfig.HttpConfig {
@@ -130,7 +142,7 @@ func newHTTPConfig(insecure string) *sdkconfig.HttpConfig {
 
 func ReadConfig(cfg io.Reader) (*CloudConfig, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("Must provide a config file")
+		return nil, fmt.Errorf("must provide a config file")
 	}
 	cc := &CloudConfig{}
 	// Read configuration

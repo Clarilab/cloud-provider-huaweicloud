@@ -6,10 +6,10 @@ import (
 	"strings"
 )
 
-// 创建弹性云服务器（按需）接口Body体。
+// PostPaidServer 创建弹性云服务器（按需）接口Body体。
 type PostPaidServer struct {
 
-	// 弹性云服务器自动释放时间。  时间格式例如：2020-01-19T03:30:52Z
+	// 弹性云服务器定时删除时间。  时间格式例如：2020-01-19T03:30:52Z
 	AutoTerminateTime *string `json:"auto_terminate_time,omitempty"`
 
 	// 如果需要使用密码方式登录云服务器，可使用adminPass字段指定云服务器管理员帐户初始登录密码。其中，Linux管理员帐户为root，Windows管理员帐户为Administrator。具体使用方法请参见接口描述信息（设置登录鉴权方式）。  密码复杂度要求：   - 长度为8-26位。  - 密码至少必须包含大写字母、小写字母、数字和特殊字符（!@$%^-_=+[{}]:,./?）中的三种。 - 密码不能包含用户名或用户名的逆序。  - Windows系统密码不能包含用户名或用户名的逆序，不能包含用户名中超过两个连续字符的部分。
@@ -21,7 +21,7 @@ type PostPaidServer struct {
 	// 是否支持随机多AZ部署。  - “true”：批量创建的ecs部署在多个AZ上 - “false”：批量创建的ecs部署在单个AZ上  > 说明： >  > 当availability_zone为空时该字段生效。
 	BatchCreateInMultiAz *bool `json:"batch_create_in_multi_az,omitempty"`
 
-	// 创建云服务器数量。  约束：  - 不传该字段时默认取值为1。 - 租户的配额足够时，最大值为500。
+	// 创建云服务器数量。  约束：  - 不传该字段时默认取值为1。 - 租户的配额足够时，最大值为100。
 	Count *int32 `json:"count,omitempty"`
 
 	// 云服务器对应数据盘相关配置。每一个数据结构代表一块待创建的数据盘。 约束：目前新创建的弹性云服务器最多可挂载23块数据盘。
@@ -38,7 +38,7 @@ type PostPaidServer struct {
 	// 当批量创建弹性云服务器时，云服务器名称是否允许重名，当count大于1的时候该参数生效。默认为True。  - True，表示允许重名。 - False，表示不允许重名。
 	IsAutoRename *bool `json:"isAutoRename,omitempty"`
 
-	// 如果需要使用SSH密钥方式登录云服务器，请指定已创建密钥的名称。  密钥可以通过密钥创建接口进行创建（请参见[创建和导入SSH密钥](https://support.huaweicloud.com/api-ecs/zh-cn_topic_0020212678.html)），或使用SSH密钥查询接口查询已有的密钥（请参见[查询SSH密钥列表](https://support.huaweicloud.com/api-ecs/ecs_03_1201.html)）。
+	// 如果需要使用SSH密钥方式登录云服务器，请指定已创建密钥的名称。  密钥可以通过密钥创建接口进行创建（请参见[创建和导入SSH密钥](https://support.huaweicloud.com/api-dew/CreateKeypair.html)），或使用SSH密钥查询接口查询已有的密钥（请参见[查询SSH密钥列表](https://support.huaweicloud.com/api-dew/ListKeypairs.html)）。
 	KeyName *string `json:"key_name,omitempty"`
 
 	// 用户自定义字段键值对。  > 说明： >  > - 最多可注入10对键值（Key/Value）。 > - 主键（Key）只能由大写字母（A-Z）、小写字母（a-z）、数字（0-9）、中划线（-）、下划线（_）、冒号（:）和小数点（.）组成，长度为[1-255]个字符。 > - 值（value）最大长度为255个字符。  系统预留字段  1. op_svc_userid : 用户ID       2. agency_name  :  委托的名称   委托是由租户管理员在统一身份认证服务（Identity and Access Management，IAM）上创建的，可以为弹性云服务器提供访问云服务的临时凭证。  > 说明： >  > 委托获取、更新请参考如下步骤： >  > 1. 使用IAM服务提供的[查询委托列表](https://support.huaweicloud.com/api-iam/zh-cn_topic_0079467614.html)接口，获取有效可用的委托名称。 > 2. 使用[更新云服务器元数](https://support.huaweicloud.com/api-ecs/zh-cn_topic_0025560298.html)据接口，更新metadata中agency_name字段为新的委托名称。  3. __support_agent_list: 云服务器是否支持企业主机安全、主机监控。 - \"hss\"：企业主机安全 - \"ces\"：主机监控  取值样例： __support_agent_list: \"hss,ces\"  可以通过查询[镜像详情](https://support.huaweicloud.com/api-ims/ims_03_0702.html)判断创建云服务器使用的镜像是否支持企业主机安全或主机监控。
@@ -73,6 +73,16 @@ type PostPaidServer struct {
 
 	// 云服务器描述信息，默认为空字符串。  - 长度最多允许85个字符。 - 不能包含“<” 和 “>”。
 	Description *string `json:"description,omitempty"`
+
+	CpuOptions *CpuOptions `json:"cpu_options,omitempty"`
+
+	SecurityOptions *SecurityOptions `json:"security_options,omitempty"`
+
+	SerialConsoleOptions *SerialConsoleOptions `json:"serial_console_options,omitempty"`
+
+	MetadataOptions *UpdateServerMetadataOptionsRequestBody `json:"metadata_options,omitempty"`
+
+	EnclaveOptions *EnclaveOptions `json:"enclave_options,omitempty"`
 }
 
 func (o PostPaidServer) String() string {

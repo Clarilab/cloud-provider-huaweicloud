@@ -302,6 +302,12 @@ func (e *EcsClient) BuildAddresses(server *model.ServerDetail, interfaces []mode
 	return nodeAddresses, nil
 }
 
+// TODO(k8s-1.37): the Huawei ECS SDK marks NovaListServerSecurityGroups,
+// NovaAssociateSecurityGroup and NovaDisassociateSecurityGroup (and their *Invoker
+// variants) as deprecated ("This function is deprecated and will be removed in the
+// future versions."), see vendor/github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2/ecs_client.go.
+// The vendored SDK documents no replacement API, so they are kept for now and the
+// SA1019 finding is excluded in .golangci.yml. Revisit on the next SDK upgrade.
 func (e *EcsClient) ListSecurityGroups(instanceID string) ([]model.NovaSecurityGroup, error) {
 	var rst []model.NovaSecurityGroup
 	err := e.wrapper(func(c *ecs.EcsClient) (interface{}, error) {
@@ -386,7 +392,10 @@ func removeFromNodeAddresses(addresses *[]v1.NodeAddress, removeAddresses ...v1.
 
 func (e *EcsClient) wrapper(handler func(*ecs.EcsClient) (interface{}, error), args ...interface{}) error {
 	return commonWrapper(func() (interface{}, error) {
-		hc := e.AuthOpts.GetHcClient("ecs")
+		hc, err := e.AuthOpts.GetHcClient("ecs")
+		if err != nil {
+			return nil, err
+		}
 		return handler(ecs.NewEcsClient(hc))
 	}, OKCodes, args...)
 }

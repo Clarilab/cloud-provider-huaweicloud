@@ -26,22 +26,32 @@ import (
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/config"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/impl"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/region"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/sdkerr"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/utils"
 	"reflect"
 	"strings"
 )
+
+// BaseCredentials compatible
+var credentialsMap = map[string]string{
+	"auth.BasicCredentials":  "basic.Credentials",
+	"auth.GlobalCredentials": "global.Credentials",
+}
 
 type HcHttpClientBuilder struct {
 	CredentialsType        []string
 	derivedAuthServiceName string
 	credentials            auth.ICredential
-	endpoint               string
+	endpoints              []string
 	httpConfig             *config.HttpConfig
 	region                 *region.Region
+	errorHandler           sdkerr.ErrorHandler
 }
 
 func NewHcHttpClientBuilder() *HcHttpClientBuilder {
 	hcHttpClientBuilder := &HcHttpClientBuilder{
 		CredentialsType: []string{"basic.Credentials"},
+		errorHandler:    sdkerr.DefaultErrorHandler{},
 	}
 	return hcHttpClientBuilder
 }
@@ -56,8 +66,12 @@ func (builder *HcHttpClientBuilder) WithDerivedAuthServiceName(derivedAuthServic
 	return builder
 }
 
-func (builder *HcHttpClientBuilder) WithEndpoint(endpoint string) *HcHttpClientBuilder {
-	builder.endpoint = endpoint
+func (builder *HcHttpClientBuilder) WithEndpoint(endpoint ...string) *HcHttpClientBuilder {
+	return builder.WithEndpoints(endpoint)
+}
+
+func (builder *HcHttpClientBuilder) WithEndpoints(endpoints []string) *HcHttpClientBuilder {
+	builder.endpoints = endpoints
 	return builder
 }
 
@@ -76,9 +90,27 @@ func (builder *HcHttpClientBuilder) WithCredential(iCredential auth.ICredential)
 	return builder
 }
 
+func (builder *HcHttpClientBuilder) WithErrorHandler(errorHandler sdkerr.ErrorHandler) *HcHttpClientBuilder {
+	builder.errorHandler = errorHandler
+	return builder
+}
+
+// Deprecated: This function may panic under certain circumstances. Use SafeBuild instead.
 func (builder *HcHttpClientBuilder) Build() *HcHttpClient {
+	client, err := builder.SafeBuild()
+	if err != nil {
+		panic(err)
+	}
+	return client
+}
+
+func (builder *HcHttpClientBuilder) SafeBuild() (client *HcHttpClient, err error) {
 	if builder.httpConfig == nil {
 		builder.httpConfig = config.DefaultHttpConfig()
+	}
+
+	if builder.httpConfig.UserAgent == "" {
+		builder.httpConfig.UserAgent = utils.GetEnvInfoString()
 	}
 
 	defaultHttpClient := impl.NewDefaultHttpClient(builder.httpConfig)
@@ -87,40 +119,52 @@ func (builder *HcHttpClientBuilder) Build() *HcHttpClient {
 		p := provider.DefaultCredentialProviderChain(builder.CredentialsType[0])
 		credentials, err := p.GetCredentials()
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 		builder.credentials = credentials
 	}
 
-	t := reflect.TypeOf(builder.credentials)
-	if t.Kind() == reflect.Ptr {
-		t = t.Elem()
-	}
-	givenCredentialsType := t.String()
-	match := false
-	for _, credentialsType := range builder.CredentialsType {
-		if credentialsType == givenCredentialsType {
-			match = true
-			break
-		}
-	}
-	if !match {
-		panic(fmt.Sprintf("Need credential type is %s, actually is %s", builder.CredentialsType, givenCredentialsType))
+	err = builder.checkCredentialType()
+	if err != nil {
+		return nil, err
 	}
 
 	if builder.region != nil {
-		builder.endpoint = builder.region.Endpoint
-		builder.credentials.ProcessAuthParams(defaultHttpClient, builder.region.Id)
+		builder.endpoints = builder.region.Endpoints
+		_, err := builder.credentials.ProcessAuthParams(defaultHttpClient, builder.region.Id)
+		if err != nil {
+			return nil, err
+		}
 
 		if credential, ok := builder.credentials.(auth.IDerivedCredential); ok {
 			credential.ProcessDerivedAuthParams(builder.derivedAuthServiceName, builder.region.Id)
 		}
 	}
 
-	if !strings.HasPrefix(builder.endpoint, "http") {
-		builder.endpoint = "https://" + builder.endpoint
+	for index, endpoint := range builder.endpoints {
+		if !strings.HasPrefix(endpoint, "http") {
+			builder.endpoints[index] = "https://" + endpoint
+		}
 	}
 
-	hcHttpClient := NewHcHttpClient(defaultHttpClient).WithEndpoint(builder.endpoint).WithCredential(builder.credentials)
-	return hcHttpClient
+	hcHttpClient := NewHcHttpClient(defaultHttpClient).WithEndpoints(builder.endpoints).
+		WithCredential(builder.credentials).WithErrorHandler(builder.errorHandler)
+	return hcHttpClient, nil
+}
+
+func (builder *HcHttpClientBuilder) checkCredentialType() error {
+	t := reflect.TypeOf(builder.credentials)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	givenCredentialsType := t.String()
+	if val, ok := credentialsMap[givenCredentialsType]; ok {
+		givenCredentialsType = val
+	}
+	for _, credentialsType := range builder.CredentialsType {
+		if credentialsType == givenCredentialsType {
+			return nil
+		}
+	}
+	return fmt.Errorf("need credential type is %v, actually is %s", builder.CredentialsType, givenCredentialsType)
 }

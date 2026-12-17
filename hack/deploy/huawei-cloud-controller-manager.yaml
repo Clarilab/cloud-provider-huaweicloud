@@ -16,7 +16,6 @@ rules:
       - authentication.k8s.io
   - resources:
       - configmaps
-      - endpoints
       - pods
       - services
       - secrets
@@ -59,7 +58,6 @@ rules:
       - ''
   - resources:
       - events
-      - endpoints
     verbs:
       - create
       - patch
@@ -160,7 +158,9 @@ spec:
                   - key: node-role.kubernetes.io/control-plane
                     operator: Exists
       securityContext:
-        runAsUser: 1001
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
       tolerations:
         - key: node.cloudprovider.kubernetes.io/uninitialized
           value: "true"

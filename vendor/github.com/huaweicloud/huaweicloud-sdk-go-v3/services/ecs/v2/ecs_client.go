@@ -1,22 +1,42 @@
 package v2
 
 import (
-	http_client "github.com/huaweicloud/huaweicloud-sdk-go-v3/core"
+	httpclient "github.com/huaweicloud/huaweicloud-sdk-go-v3/core"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/invoker"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/ecs/v2/model"
 )
 
 type EcsClient struct {
-	HcClient *http_client.HcHttpClient
+	HcClient *httpclient.HcHttpClient
 }
 
-func NewEcsClient(hcClient *http_client.HcHttpClient) *EcsClient {
+func NewEcsClient(hcClient *httpclient.HcHttpClient) *EcsClient {
 	return &EcsClient{HcClient: hcClient}
 }
 
-func EcsClientBuilder() *http_client.HcHttpClientBuilder {
-	builder := http_client.NewHcHttpClientBuilder()
+func EcsClientBuilder() *httpclient.HcHttpClientBuilder {
+	builder := httpclient.NewHcHttpClientBuilder()
 	return builder
+}
+
+// AcceptScheduledEvent 接受并授权执行计划事件操作
+//
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) AcceptScheduledEvent(request *model.AcceptScheduledEventRequest) (*model.AcceptScheduledEventResponse, error) {
+	requestDef := GenReqDefForAcceptScheduledEvent()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.AcceptScheduledEventResponse), nil
+	}
+}
+
+// AcceptScheduledEventInvoker 接受并授权执行计划事件操作
+func (c *EcsClient) AcceptScheduledEventInvoker(request *model.AcceptScheduledEventRequest) *AcceptScheduledEventInvoker {
+	requestDef := GenReqDefForAcceptScheduledEvent()
+	return &AcceptScheduledEventInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // AddServerGroupMember 添加云服务器组成员
@@ -40,6 +60,7 @@ func (c *EcsClient) AddServerGroupMemberInvoker(request *model.AddServerGroupMem
 	return &AddServerGroupMemberInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // AssociateServerVirtualIp 云服务器网卡配置虚拟IP地址
 //
 // 虚拟IP地址用于为网卡提供第二个IP地址，同时支持与多个弹性云服务器的网卡绑定，从而实现多个弹性云服务器之间的高可用性。
@@ -61,6 +82,7 @@ func (c *EcsClient) AssociateServerVirtualIp(request *model.AssociateServerVirtu
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // AssociateServerVirtualIpInvoker 云服务器网卡配置虚拟IP地址
 func (c *EcsClient) AssociateServerVirtualIpInvoker(request *model.AssociateServerVirtualIpRequest) *AssociateServerVirtualIpInvoker {
 	requestDef := GenReqDefForAssociateServerVirtualIp()
@@ -86,6 +108,29 @@ func (c *EcsClient) AttachServerVolume(request *model.AttachServerVolumeRequest)
 func (c *EcsClient) AttachServerVolumeInvoker(request *model.AttachServerVolumeRequest) *AttachServerVolumeInvoker {
 	requestDef := GenReqDefForAttachServerVolume()
 	return &AttachServerVolumeInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// BatchAddServerGroupMember 云服务器组批量添加成员
+//
+// 将云服务器加入云服务器组。添加成功后，该云服务器与云服务器组中的其他成员尽量分散地创建在不同主机上。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) BatchAddServerGroupMember(request *model.BatchAddServerGroupMemberRequest) (*model.BatchAddServerGroupMemberResponse, error) {
+	requestDef := GenReqDefForBatchAddServerGroupMember()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.BatchAddServerGroupMemberResponse), nil
+	}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// BatchAddServerGroupMemberInvoker 云服务器组批量添加成员
+func (c *EcsClient) BatchAddServerGroupMemberInvoker(request *model.BatchAddServerGroupMemberRequest) *BatchAddServerGroupMemberInvoker {
+	requestDef := GenReqDefForBatchAddServerGroupMember()
+	return &BatchAddServerGroupMemberInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // BatchAddServerNics 批量添加云服务器网卡
@@ -153,6 +198,29 @@ func (c *EcsClient) BatchCreateServerTagsInvoker(request *model.BatchCreateServe
 	return &BatchCreateServerTagsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// BatchDeleteServerGroupMember 云服务器组批量删除成员
+//
+// 将弹性云服务器移出云服务器组。移出后，该云服务器与云服务器组中的成员不再遵从反亲和策略。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) BatchDeleteServerGroupMember(request *model.BatchDeleteServerGroupMemberRequest) (*model.BatchDeleteServerGroupMemberResponse, error) {
+	requestDef := GenReqDefForBatchDeleteServerGroupMember()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.BatchDeleteServerGroupMemberResponse), nil
+	}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// BatchDeleteServerGroupMemberInvoker 云服务器组批量删除成员
+func (c *EcsClient) BatchDeleteServerGroupMemberInvoker(request *model.BatchDeleteServerGroupMemberRequest) *BatchDeleteServerGroupMemberInvoker {
+	requestDef := GenReqDefForBatchDeleteServerGroupMember()
+	return &BatchDeleteServerGroupMemberInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // BatchDeleteServerNics 批量删除云服务器网卡
 //
 // 卸载并删除云服务器中的一张或多张网卡。
@@ -197,6 +265,26 @@ func (c *EcsClient) BatchDeleteServerTagsInvoker(request *model.BatchDeleteServe
 	return &BatchDeleteServerTagsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// BatchDetachVolumes 批量卸载指定共享盘
+//
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) BatchDetachVolumes(request *model.BatchDetachVolumesRequest) (*model.BatchDetachVolumesResponse, error) {
+	requestDef := GenReqDefForBatchDetachVolumes()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.BatchDetachVolumesResponse), nil
+	}
+}
+
+// BatchDetachVolumesInvoker 批量卸载指定共享盘
+func (c *EcsClient) BatchDetachVolumesInvoker(request *model.BatchDetachVolumesRequest) *BatchDetachVolumesInvoker {
+	requestDef := GenReqDefForBatchDetachVolumes()
+	return &BatchDetachVolumesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // BatchRebootServers 批量重启云服务器
 //
 // 根据给定的云服务器ID列表，批量重启云服务器，一次最多可以重启1000台。
@@ -237,6 +325,27 @@ func (c *EcsClient) BatchResetServersPassword(request *model.BatchResetServersPa
 func (c *EcsClient) BatchResetServersPasswordInvoker(request *model.BatchResetServersPasswordRequest) *BatchResetServersPasswordInvoker {
 	requestDef := GenReqDefForBatchResetServersPassword()
 	return &BatchResetServersPasswordInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// BatchResizeServers 批量变更云服务器规格
+//
+// 批量变更云服务器规格
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) BatchResizeServers(request *model.BatchResizeServersRequest) (*model.BatchResizeServersResponse, error) {
+	requestDef := GenReqDefForBatchResizeServers()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.BatchResizeServersResponse), nil
+	}
+}
+
+// BatchResizeServersInvoker 批量变更云服务器规格
+func (c *EcsClient) BatchResizeServersInvoker(request *model.BatchResizeServersRequest) *BatchResizeServersInvoker {
+	requestDef := GenReqDefForBatchResizeServers()
+	return &BatchResizeServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // BatchStartServers 批量启动云服务器
@@ -303,6 +412,48 @@ func (c *EcsClient) BatchUpdateServersNameInvoker(request *model.BatchUpdateServ
 	return &BatchUpdateServersNameInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// ChangeServerChargeMode 更换云服务器计费模式
+//
+// 更换云服务器的计费模式
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ChangeServerChargeMode(request *model.ChangeServerChargeModeRequest) (*model.ChangeServerChargeModeResponse, error) {
+	requestDef := GenReqDefForChangeServerChargeMode()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ChangeServerChargeModeResponse), nil
+	}
+}
+
+// ChangeServerChargeModeInvoker 更换云服务器计费模式
+func (c *EcsClient) ChangeServerChargeModeInvoker(request *model.ChangeServerChargeModeRequest) *ChangeServerChargeModeInvoker {
+	requestDef := GenReqDefForChangeServerChargeMode()
+	return &ChangeServerChargeModeInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ChangeServerNetworkInterface 更新云服务器指定网卡属性
+//
+// 更新云服务器指定网卡属性，当前仅支持更新网卡IP。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ChangeServerNetworkInterface(request *model.ChangeServerNetworkInterfaceRequest) (*model.ChangeServerNetworkInterfaceResponse, error) {
+	requestDef := GenReqDefForChangeServerNetworkInterface()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ChangeServerNetworkInterfaceResponse), nil
+	}
+}
+
+// ChangeServerNetworkInterfaceInvoker 更新云服务器指定网卡属性
+func (c *EcsClient) ChangeServerNetworkInterfaceInvoker(request *model.ChangeServerNetworkInterfaceRequest) *ChangeServerNetworkInterfaceInvoker {
+	requestDef := GenReqDefForChangeServerNetworkInterface()
+	return &ChangeServerNetworkInterfaceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // ChangeServerOsWithCloudInit 切换弹性云服务器操作系统(安装Cloud init)
 //
 // 切换弹性云服务器操作系统。支持弹性云服务器数据盘不变的情况下，使用新镜像重装系统盘。
@@ -347,6 +498,48 @@ func (c *EcsClient) ChangeServerOsWithoutCloudInit(request *model.ChangeServerOs
 func (c *EcsClient) ChangeServerOsWithoutCloudInitInvoker(request *model.ChangeServerOsWithoutCloudInitRequest) *ChangeServerOsWithoutCloudInitInvoker {
 	requestDef := GenReqDefForChangeServerOsWithoutCloudInit()
 	return &ChangeServerOsWithoutCloudInitInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ChangeVpc 云服务器切换虚拟私有云
+//
+// 云服务器切换虚拟私有云。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ChangeVpc(request *model.ChangeVpcRequest) (*model.ChangeVpcResponse, error) {
+	requestDef := GenReqDefForChangeVpc()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ChangeVpcResponse), nil
+	}
+}
+
+// ChangeVpcInvoker 云服务器切换虚拟私有云
+func (c *EcsClient) ChangeVpcInvoker(request *model.ChangeVpcRequest) *ChangeVpcInvoker {
+	requestDef := GenReqDefForChangeVpc()
+	return &ChangeVpcInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// CreateLaunchTemplate 创建模板
+//
+// 创建启动模板。将创建一个全新的模板，并自动生成版本号为1的作为默认版本。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) CreateLaunchTemplate(request *model.CreateLaunchTemplateRequest) (*model.CreateLaunchTemplateResponse, error) {
+	requestDef := GenReqDefForCreateLaunchTemplate()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.CreateLaunchTemplateResponse), nil
+	}
+}
+
+// CreateLaunchTemplateInvoker 创建模板
+func (c *EcsClient) CreateLaunchTemplateInvoker(request *model.CreateLaunchTemplateRequest) *CreateLaunchTemplateInvoker {
+	requestDef := GenReqDefForCreateLaunchTemplate()
+	return &CreateLaunchTemplateInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // CreatePostPaidServers 创建云服务器(按需)
@@ -447,6 +640,47 @@ func (c *EcsClient) CreateServers(request *model.CreateServersRequest) (*model.C
 func (c *EcsClient) CreateServersInvoker(request *model.CreateServersRequest) *CreateServersInvoker {
 	requestDef := GenReqDefForCreateServers()
 	return &CreateServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// DeleteLaunchTemplates 删除模板
+//
+// 删除启动模板。删除一个启动模板。并同时删除模板下所有的版本。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) DeleteLaunchTemplates(request *model.DeleteLaunchTemplatesRequest) (*model.DeleteLaunchTemplatesResponse, error) {
+	requestDef := GenReqDefForDeleteLaunchTemplates()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.DeleteLaunchTemplatesResponse), nil
+	}
+}
+
+// DeleteLaunchTemplatesInvoker 删除模板
+func (c *EcsClient) DeleteLaunchTemplatesInvoker(request *model.DeleteLaunchTemplatesRequest) *DeleteLaunchTemplatesInvoker {
+	requestDef := GenReqDefForDeleteLaunchTemplates()
+	return &DeleteLaunchTemplatesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// DeleteRecycleBinServer 删除回收站中虚拟机
+//
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) DeleteRecycleBinServer(request *model.DeleteRecycleBinServerRequest) (*model.DeleteRecycleBinServerResponse, error) {
+	requestDef := GenReqDefForDeleteRecycleBinServer()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.DeleteRecycleBinServerResponse), nil
+	}
+}
+
+// DeleteRecycleBinServerInvoker 删除回收站中虚拟机
+func (c *EcsClient) DeleteRecycleBinServerInvoker(request *model.DeleteRecycleBinServerRequest) *DeleteRecycleBinServerInvoker {
+	requestDef := GenReqDefForDeleteRecycleBinServer()
+	return &DeleteRecycleBinServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // DeleteServerGroup 删除云服务器组
@@ -579,6 +813,7 @@ func (c *EcsClient) DetachServerVolumeInvoker(request *model.DetachServerVolumeR
 	return &DetachServerVolumeInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // DisassociateServerVirtualIp 云服务器网卡解绑虚拟IP地址
 //
 // 虚拟IP地址用于为网卡提供第二个IP地址，同时支持与多个弹性云服务器的网卡绑定，从而实现多个弹性云服务器之间的高可用性。
@@ -596,10 +831,95 @@ func (c *EcsClient) DisassociateServerVirtualIp(request *model.DisassociateServe
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // DisassociateServerVirtualIpInvoker 云服务器网卡解绑虚拟IP地址
 func (c *EcsClient) DisassociateServerVirtualIpInvoker(request *model.DisassociateServerVirtualIpRequest) *DisassociateServerVirtualIpInvoker {
 	requestDef := GenReqDefForDisassociateServerVirtualIp()
 	return &DisassociateServerVirtualIpInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ExecuteServerDump 触发云服务器内核dump
+//
+// 触发云服务器内核dump
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ExecuteServerDump(request *model.ExecuteServerDumpRequest) (*model.ExecuteServerDumpResponse, error) {
+	requestDef := GenReqDefForExecuteServerDump()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ExecuteServerDumpResponse), nil
+	}
+}
+
+// ExecuteServerDumpInvoker 触发云服务器内核dump
+func (c *EcsClient) ExecuteServerDumpInvoker(request *model.ExecuteServerDumpRequest) *ExecuteServerDumpInvoker {
+	requestDef := GenReqDefForExecuteServerDump()
+	return &ExecuteServerDumpInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ExecuteServerRedeploy 重部署云服务器
+//
+// 重部署云服务器
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ExecuteServerRedeploy(request *model.ExecuteServerRedeployRequest) (*model.ExecuteServerRedeployResponse, error) {
+	requestDef := GenReqDefForExecuteServerRedeploy()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ExecuteServerRedeployResponse), nil
+	}
+}
+
+// ExecuteServerRedeployInvoker 重部署云服务器
+func (c *EcsClient) ExecuteServerRedeployInvoker(request *model.ExecuteServerRedeployRequest) *ExecuteServerRedeployInvoker {
+	requestDef := GenReqDefForExecuteServerRedeploy()
+	return &ExecuteServerRedeployInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ListCloudServers 查询云服务器列表接口
+//
+// 查询云服务器列表接口。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListCloudServers(request *model.ListCloudServersRequest) (*model.ListCloudServersResponse, error) {
+	requestDef := GenReqDefForListCloudServers()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListCloudServersResponse), nil
+	}
+}
+
+// ListCloudServersInvoker 查询云服务器列表接口
+func (c *EcsClient) ListCloudServersInvoker(request *model.ListCloudServersRequest) *ListCloudServersInvoker {
+	requestDef := GenReqDefForListCloudServers()
+	return &ListCloudServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ListFlavorSellPolicies 查询规格销售策略
+//
+// 查询规格销售策略。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListFlavorSellPolicies(request *model.ListFlavorSellPoliciesRequest) (*model.ListFlavorSellPoliciesResponse, error) {
+	requestDef := GenReqDefForListFlavorSellPolicies()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListFlavorSellPoliciesResponse), nil
+	}
+}
+
+// ListFlavorSellPoliciesInvoker 查询规格销售策略
+func (c *EcsClient) ListFlavorSellPoliciesInvoker(request *model.ListFlavorSellPoliciesRequest) *ListFlavorSellPoliciesInvoker {
+	requestDef := GenReqDefForListFlavorSellPolicies()
+	return &ListFlavorSellPoliciesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // ListFlavors 查询规格详情和规格扩展信息列表
@@ -623,6 +943,47 @@ func (c *EcsClient) ListFlavorsInvoker(request *model.ListFlavorsRequest) *ListF
 	return &ListFlavorsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// ListLaunchTemplateVersions 查询模板版本列表
+//
+// 根据用户请求条件从数据库筛选、查询启动模板的版本相关信息，支持按照image_id和flavor_id进行过滤。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListLaunchTemplateVersions(request *model.ListLaunchTemplateVersionsRequest) (*model.ListLaunchTemplateVersionsResponse, error) {
+	requestDef := GenReqDefForListLaunchTemplateVersions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListLaunchTemplateVersionsResponse), nil
+	}
+}
+
+// ListLaunchTemplateVersionsInvoker 查询模板版本列表
+func (c *EcsClient) ListLaunchTemplateVersionsInvoker(request *model.ListLaunchTemplateVersionsRequest) *ListLaunchTemplateVersionsInvoker {
+	requestDef := GenReqDefForListLaunchTemplateVersions()
+	return &ListLaunchTemplateVersionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ListRecycleBinServers 查询回收站中虚拟机列表
+//
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListRecycleBinServers(request *model.ListRecycleBinServersRequest) (*model.ListRecycleBinServersResponse, error) {
+	requestDef := GenReqDefForListRecycleBinServers()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListRecycleBinServersResponse), nil
+	}
+}
+
+// ListRecycleBinServersInvoker 查询回收站中虚拟机列表
+func (c *EcsClient) ListRecycleBinServersInvoker(request *model.ListRecycleBinServersRequest) *ListRecycleBinServersInvoker {
+	requestDef := GenReqDefForListRecycleBinServers()
+	return &ListRecycleBinServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // ListResizeFlavors 查询云服务器规格变更支持列表
 //
 // 变更规格时，部分规格的云服务器之间不能互相变更。您可以通过本接口，通过指定弹性云服务器规格，查询该规格可以变更的规格列表。
@@ -644,7 +1005,50 @@ func (c *EcsClient) ListResizeFlavorsInvoker(request *model.ListResizeFlavorsReq
 	return &ListResizeFlavorsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
-// ListServerBlockDevices 查询弹性云服务器磁盘信息
+// ListScheduledEvents 查询计划事件列表
+//
+// 查询计划事件列表
+// 支持查看过去7天内计划事件
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListScheduledEvents(request *model.ListScheduledEventsRequest) (*model.ListScheduledEventsResponse, error) {
+	requestDef := GenReqDefForListScheduledEvents()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListScheduledEventsResponse), nil
+	}
+}
+
+// ListScheduledEventsInvoker 查询计划事件列表
+func (c *EcsClient) ListScheduledEventsInvoker(request *model.ListScheduledEventsRequest) *ListScheduledEventsInvoker {
+	requestDef := GenReqDefForListScheduledEvents()
+	return &ListScheduledEventsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ListServerAzInfo 查询可用区列表
+//
+// 查询可用区列表
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListServerAzInfo(request *model.ListServerAzInfoRequest) (*model.ListServerAzInfoResponse, error) {
+	requestDef := GenReqDefForListServerAzInfo()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListServerAzInfoResponse), nil
+	}
+}
+
+// ListServerAzInfoInvoker 查询可用区列表
+func (c *EcsClient) ListServerAzInfoInvoker(request *model.ListServerAzInfoRequest) *ListServerAzInfoInvoker {
+	requestDef := GenReqDefForListServerAzInfo()
+	return &ListServerAzInfoInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ListServerBlockDevices 查询弹性云服务器挂载磁盘列表详情信息
 //
 // 查询弹性云服务器挂载的磁盘信息。
 //
@@ -659,7 +1063,7 @@ func (c *EcsClient) ListServerBlockDevices(request *model.ListServerBlockDevices
 	}
 }
 
-// ListServerBlockDevicesInvoker 查询弹性云服务器磁盘信息
+// ListServerBlockDevicesInvoker 查询弹性云服务器挂载磁盘列表详情信息
 func (c *EcsClient) ListServerBlockDevicesInvoker(request *model.ListServerBlockDevicesRequest) *ListServerBlockDevicesInvoker {
 	requestDef := GenReqDefForListServerBlockDevices()
 	return &ListServerBlockDevicesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
@@ -732,6 +1136,28 @@ func (c *EcsClient) ListServerTagsInvoker(request *model.ListServerTagsRequest) 
 	return &ListServerTagsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// ListServerVolumeAttachments 查询弹性云服务器挂载磁盘列表信息
+//
+// 查询弹性云服务器挂载的磁盘信息。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListServerVolumeAttachments(request *model.ListServerVolumeAttachmentsRequest) (*model.ListServerVolumeAttachmentsResponse, error) {
+	requestDef := GenReqDefForListServerVolumeAttachments()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListServerVolumeAttachmentsResponse), nil
+	}
+}
+
+// ListServerVolumeAttachmentsInvoker 查询弹性云服务器挂载磁盘列表信息
+func (c *EcsClient) ListServerVolumeAttachmentsInvoker(request *model.ListServerVolumeAttachmentsRequest) *ListServerVolumeAttachmentsInvoker {
+	requestDef := GenReqDefForListServerVolumeAttachments()
+	return &ListServerVolumeAttachmentsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // ListServersByTag 按标签查询云服务器列表
 //
 // 使用标签过滤弹性云服务器，并返回云服务器使用的所有标签和资源列表。
@@ -747,6 +1173,7 @@ func (c *EcsClient) ListServersByTag(request *model.ListServersByTagRequest) (*m
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // ListServersByTagInvoker 按标签查询云服务器列表
 func (c *EcsClient) ListServersByTagInvoker(request *model.ListServersByTagRequest) *ListServersByTagInvoker {
 	requestDef := GenReqDefForListServersByTag()
@@ -776,6 +1203,27 @@ func (c *EcsClient) ListServersDetailsInvoker(request *model.ListServersDetailsR
 	return &ListServersDetailsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// ListTemplates 查询模板列表
+//
+// 根据用户请求条件从数据库筛选、查询启动模板相关信息。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ListTemplates(request *model.ListTemplatesRequest) (*model.ListTemplatesResponse, error) {
+	requestDef := GenReqDefForListTemplates()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ListTemplatesResponse), nil
+	}
+}
+
+// ListTemplatesInvoker 查询模板列表
+func (c *EcsClient) ListTemplatesInvoker(request *model.ListTemplatesRequest) *ListTemplatesInvoker {
+	requestDef := GenReqDefForListTemplates()
+	return &ListTemplatesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // MigrateServer 冷迁移云服务器
 //
 // - 将部署在专属主机上的弹性云服务器迁移至其他专属主机。
@@ -799,6 +1247,7 @@ func (c *EcsClient) MigrateServerInvoker(request *model.MigrateServerRequest) *M
 	return &MigrateServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaAssociateSecurityGroup 添加安全组
 //
 // 为弹性云服务器添加一个安全组。
@@ -816,12 +1265,37 @@ func (c *EcsClient) NovaAssociateSecurityGroup(request *model.NovaAssociateSecur
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaAssociateSecurityGroupInvoker 添加安全组
 func (c *EcsClient) NovaAssociateSecurityGroupInvoker(request *model.NovaAssociateSecurityGroupRequest) *NovaAssociateSecurityGroupInvoker {
 	requestDef := GenReqDefForNovaAssociateSecurityGroup()
 	return &NovaAssociateSecurityGroupInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaAttachInterface 添加云服务器网卡
+//
+// 给云服务器添加一张网卡。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) NovaAttachInterface(request *model.NovaAttachInterfaceRequest) (*model.NovaAttachInterfaceResponse, error) {
+	requestDef := GenReqDefForNovaAttachInterface()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.NovaAttachInterfaceResponse), nil
+	}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaAttachInterfaceInvoker 添加云服务器网卡
+func (c *EcsClient) NovaAttachInterfaceInvoker(request *model.NovaAttachInterfaceRequest) *NovaAttachInterfaceInvoker {
+	requestDef := GenReqDefForNovaAttachInterface()
+	return &NovaAttachInterfaceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaCreateKeypair 创建和导入SSH密钥
 //
 // 创建SSH密钥，或把公钥导入系统，生成密钥对。
@@ -839,12 +1313,14 @@ func (c *EcsClient) NovaCreateKeypair(request *model.NovaCreateKeypairRequest) (
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaCreateKeypairInvoker 创建和导入SSH密钥
 func (c *EcsClient) NovaCreateKeypairInvoker(request *model.NovaCreateKeypairRequest) *NovaCreateKeypairInvoker {
 	requestDef := GenReqDefForNovaCreateKeypair()
 	return &NovaCreateKeypairInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaCreateServers 创建云服务器
 //
 // 创建一台弹性云服务器。
@@ -864,12 +1340,14 @@ func (c *EcsClient) NovaCreateServers(request *model.NovaCreateServersRequest) (
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaCreateServersInvoker 创建云服务器
 func (c *EcsClient) NovaCreateServersInvoker(request *model.NovaCreateServersRequest) *NovaCreateServersInvoker {
 	requestDef := GenReqDefForNovaCreateServers()
 	return &NovaCreateServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDeleteKeypair 删除SSH密钥
 //
 // 根据SSH密钥的名称，删除指定SSH密钥。
@@ -885,12 +1363,14 @@ func (c *EcsClient) NovaDeleteKeypair(request *model.NovaDeleteKeypairRequest) (
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDeleteKeypairInvoker 删除SSH密钥
 func (c *EcsClient) NovaDeleteKeypairInvoker(request *model.NovaDeleteKeypairRequest) *NovaDeleteKeypairInvoker {
 	requestDef := GenReqDefForNovaDeleteKeypair()
 	return &NovaDeleteKeypairInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDeleteServer 删除云服务器
 //
 // 删除一台云服务器。
@@ -906,12 +1386,14 @@ func (c *EcsClient) NovaDeleteServer(request *model.NovaDeleteServerRequest) (*m
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDeleteServerInvoker 删除云服务器
 func (c *EcsClient) NovaDeleteServerInvoker(request *model.NovaDeleteServerRequest) *NovaDeleteServerInvoker {
 	requestDef := GenReqDefForNovaDeleteServer()
 	return &NovaDeleteServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDisassociateSecurityGroup 移除安全组
 //
 // 移除弹性云服务器中的安全组。
@@ -927,12 +1409,14 @@ func (c *EcsClient) NovaDisassociateSecurityGroup(request *model.NovaDisassociat
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaDisassociateSecurityGroupInvoker 移除安全组
 func (c *EcsClient) NovaDisassociateSecurityGroupInvoker(request *model.NovaDisassociateSecurityGroupRequest) *NovaDisassociateSecurityGroupInvoker {
 	requestDef := GenReqDefForNovaDisassociateSecurityGroup()
 	return &NovaDisassociateSecurityGroupInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListAvailabilityZones 查询可用区列表
 //
 // 查询可用域列表。
@@ -948,12 +1432,14 @@ func (c *EcsClient) NovaListAvailabilityZones(request *model.NovaListAvailabilit
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListAvailabilityZonesInvoker 查询可用区列表
 func (c *EcsClient) NovaListAvailabilityZonesInvoker(request *model.NovaListAvailabilityZonesRequest) *NovaListAvailabilityZonesInvoker {
 	requestDef := GenReqDefForNovaListAvailabilityZones()
 	return &NovaListAvailabilityZonesInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListKeypairs 查询SSH密钥列表
 //
 // 查询SSH密钥信息列表。
@@ -969,12 +1455,14 @@ func (c *EcsClient) NovaListKeypairs(request *model.NovaListKeypairsRequest) (*m
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListKeypairsInvoker 查询SSH密钥列表
 func (c *EcsClient) NovaListKeypairsInvoker(request *model.NovaListKeypairsRequest) *NovaListKeypairsInvoker {
 	requestDef := GenReqDefForNovaListKeypairs()
 	return &NovaListKeypairsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListServerSecurityGroups 查询指定云服务器安全组列表
 //
 // 查询指定弹性云服务器的安全组。
@@ -990,12 +1478,37 @@ func (c *EcsClient) NovaListServerSecurityGroups(request *model.NovaListServerSe
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListServerSecurityGroupsInvoker 查询指定云服务器安全组列表
 func (c *EcsClient) NovaListServerSecurityGroupsInvoker(request *model.NovaListServerSecurityGroupsRequest) *NovaListServerSecurityGroupsInvoker {
 	requestDef := GenReqDefForNovaListServerSecurityGroups()
 	return &NovaListServerSecurityGroupsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaListServers 查询云服务器列表
+//
+// 查询云服务器信息列表。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) NovaListServers(request *model.NovaListServersRequest) (*model.NovaListServersResponse, error) {
+	requestDef := GenReqDefForNovaListServers()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.NovaListServersResponse), nil
+	}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaListServersInvoker 查询云服务器列表
+func (c *EcsClient) NovaListServersInvoker(request *model.NovaListServersRequest) *NovaListServersInvoker {
+	requestDef := GenReqDefForNovaListServers()
+	return &NovaListServersInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListServersDetails 查询云服务器详情列表
 //
 // 查询云服务器详情信息列表。
@@ -1011,12 +1524,37 @@ func (c *EcsClient) NovaListServersDetails(request *model.NovaListServersDetails
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaListServersDetailsInvoker 查询云服务器详情列表
 func (c *EcsClient) NovaListServersDetailsInvoker(request *model.NovaListServersDetailsRequest) *NovaListServersDetailsInvoker {
 	requestDef := GenReqDefForNovaListServersDetails()
 	return &NovaListServersDetailsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaShowFlavorExtraSpecs 查询云服务器规格extra_specs的详情
+//
+// 查询指定的规格的详细信息。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) NovaShowFlavorExtraSpecs(request *model.NovaShowFlavorExtraSpecsRequest) (*model.NovaShowFlavorExtraSpecsResponse, error) {
+	requestDef := GenReqDefForNovaShowFlavorExtraSpecs()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.NovaShowFlavorExtraSpecsResponse), nil
+	}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaShowFlavorExtraSpecsInvoker 查询云服务器规格extra_specs的详情
+func (c *EcsClient) NovaShowFlavorExtraSpecsInvoker(request *model.NovaShowFlavorExtraSpecsRequest) *NovaShowFlavorExtraSpecsInvoker {
+	requestDef := GenReqDefForNovaShowFlavorExtraSpecs()
+	return &NovaShowFlavorExtraSpecsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaShowKeypair 查询SSH密钥详情
 //
 // 根据SSH密钥名称查询指定SSH密钥。
@@ -1032,12 +1570,14 @@ func (c *EcsClient) NovaShowKeypair(request *model.NovaShowKeypairRequest) (*mod
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaShowKeypairInvoker 查询SSH密钥详情
 func (c *EcsClient) NovaShowKeypairInvoker(request *model.NovaShowKeypairRequest) *NovaShowKeypairInvoker {
 	requestDef := GenReqDefForNovaShowKeypair()
 	return &NovaShowKeypairInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaShowServer 查询云服务器详情
 //
 // 根据云服务器ID，查询云服务器的详细信息。
@@ -1053,33 +1593,37 @@ func (c *EcsClient) NovaShowServer(request *model.NovaShowServerRequest) (*model
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // NovaShowServerInvoker 查询云服务器详情
 func (c *EcsClient) NovaShowServerInvoker(request *model.NovaShowServerRequest) *NovaShowServerInvoker {
 	requestDef := GenReqDefForNovaShowServer()
 	return &NovaShowServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
-// RegisterServerAutoRecovery 管理云服务器自动恢复动作
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaShowServerInterface 查询指定云服务器网卡信息
 //
-// 配置、删除云服务器自动恢复动作。
+// 根据网卡ID，查询云服务器网卡信息。
 //
 // Please refer to HUAWEI cloud API Explorer for details.
-func (c *EcsClient) RegisterServerAutoRecovery(request *model.RegisterServerAutoRecoveryRequest) (*model.RegisterServerAutoRecoveryResponse, error) {
-	requestDef := GenReqDefForRegisterServerAutoRecovery()
+func (c *EcsClient) NovaShowServerInterface(request *model.NovaShowServerInterfaceRequest) (*model.NovaShowServerInterfaceResponse, error) {
+	requestDef := GenReqDefForNovaShowServerInterface()
 
 	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
 		return nil, err
 	} else {
-		return resp.(*model.RegisterServerAutoRecoveryResponse), nil
+		return resp.(*model.NovaShowServerInterfaceResponse), nil
 	}
 }
 
-// RegisterServerAutoRecoveryInvoker 管理云服务器自动恢复动作
-func (c *EcsClient) RegisterServerAutoRecoveryInvoker(request *model.RegisterServerAutoRecoveryRequest) *RegisterServerAutoRecoveryInvoker {
-	requestDef := GenReqDefForRegisterServerAutoRecovery()
-	return &RegisterServerAutoRecoveryInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+// Deprecated: This function is deprecated and will be removed in the future versions.
+// NovaShowServerInterfaceInvoker 查询指定云服务器网卡信息
+func (c *EcsClient) NovaShowServerInterfaceInvoker(request *model.NovaShowServerInterfaceRequest) *NovaShowServerInterfaceInvoker {
+	requestDef := GenReqDefForNovaShowServerInterface()
+	return &NovaShowServerInterfaceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // RegisterServerMonitor 注册云服务器监控
 //
 // 将云服务器添加到监控表中。
@@ -1097,6 +1641,7 @@ func (c *EcsClient) RegisterServerMonitor(request *model.RegisterServerMonitorRe
 	}
 }
 
+// Deprecated: This function is deprecated and will be removed in the future versions.
 // RegisterServerMonitorInvoker 注册云服务器监控
 func (c *EcsClient) RegisterServerMonitorInvoker(request *model.RegisterServerMonitorRequest) *RegisterServerMonitorInvoker {
 	requestDef := GenReqDefForRegisterServerMonitor()
@@ -1224,6 +1769,111 @@ func (c *EcsClient) ResizeServerInvoker(request *model.ResizeServerRequest) *Res
 	return &ResizeServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// RevertRecycleBinServer 恢复回收站中虚拟机
+//
+// 回收站中的虚拟机从回收站中恢复
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) RevertRecycleBinServer(request *model.RevertRecycleBinServerRequest) (*model.RevertRecycleBinServerResponse, error) {
+	requestDef := GenReqDefForRevertRecycleBinServer()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.RevertRecycleBinServerResponse), nil
+	}
+}
+
+// RevertRecycleBinServerInvoker 恢复回收站中虚拟机
+func (c *EcsClient) RevertRecycleBinServerInvoker(request *model.RevertRecycleBinServerRequest) *RevertRecycleBinServerInvoker {
+	requestDef := GenReqDefForRevertRecycleBinServer()
+	return &RevertRecycleBinServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowAppendableVolumeQuota 查询包周期虚拟机可以追加卷数量
+//
+// 查询包周期虚拟机可以追加卷数量
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowAppendableVolumeQuota(request *model.ShowAppendableVolumeQuotaRequest) (*model.ShowAppendableVolumeQuotaResponse, error) {
+	requestDef := GenReqDefForShowAppendableVolumeQuota()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowAppendableVolumeQuotaResponse), nil
+	}
+}
+
+// ShowAppendableVolumeQuotaInvoker 查询包周期虚拟机可以追加卷数量
+func (c *EcsClient) ShowAppendableVolumeQuotaInvoker(request *model.ShowAppendableVolumeQuotaRequest) *ShowAppendableVolumeQuotaInvoker {
+	requestDef := GenReqDefForShowAppendableVolumeQuota()
+	return &ShowAppendableVolumeQuotaInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowFlavorCapacity 查询规格的容量
+//
+// 查询规格的容量
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowFlavorCapacity(request *model.ShowFlavorCapacityRequest) (*model.ShowFlavorCapacityResponse, error) {
+	requestDef := GenReqDefForShowFlavorCapacity()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowFlavorCapacityResponse), nil
+	}
+}
+
+// ShowFlavorCapacityInvoker 查询规格的容量
+func (c *EcsClient) ShowFlavorCapacityInvoker(request *model.ShowFlavorCapacityRequest) *ShowFlavorCapacityInvoker {
+	requestDef := GenReqDefForShowFlavorCapacity()
+	return &ShowFlavorCapacityInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowMetadataOptions 查询云服务器元数据配置
+//
+// 查询云服务器元数据配置，通过本接口，您可以查询指定云服务器的元数据配置。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowMetadataOptions(request *model.ShowMetadataOptionsRequest) (*model.ShowMetadataOptionsResponse, error) {
+	requestDef := GenReqDefForShowMetadataOptions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowMetadataOptionsResponse), nil
+	}
+}
+
+// ShowMetadataOptionsInvoker 查询云服务器元数据配置
+func (c *EcsClient) ShowMetadataOptionsInvoker(request *model.ShowMetadataOptionsRequest) *ShowMetadataOptionsInvoker {
+	requestDef := GenReqDefForShowMetadataOptions()
+	return &ShowMetadataOptionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowRecycleBin 查询回收站配置
+//
+// 查询回收站配置
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowRecycleBin(request *model.ShowRecycleBinRequest) (*model.ShowRecycleBinResponse, error) {
+	requestDef := GenReqDefForShowRecycleBin()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowRecycleBinResponse), nil
+	}
+}
+
+// ShowRecycleBinInvoker 查询回收站配置
+func (c *EcsClient) ShowRecycleBinInvoker(request *model.ShowRecycleBinRequest) *ShowRecycleBinInvoker {
+	requestDef := GenReqDefForShowRecycleBin()
+	return &ShowRecycleBinInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // ShowResetPasswordFlag 查询是否支持一键重置密码
 //
 // 查询弹性云服务器是否支持一键重置密码。
@@ -1243,6 +1893,27 @@ func (c *EcsClient) ShowResetPasswordFlag(request *model.ShowResetPasswordFlagRe
 func (c *EcsClient) ShowResetPasswordFlagInvoker(request *model.ShowResetPasswordFlagRequest) *ShowResetPasswordFlagInvoker {
 	requestDef := GenReqDefForShowResetPasswordFlag()
 	return &ShowResetPasswordFlagInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowSerialConsoleActions 获取串口登录地址
+//
+// 获取云服务器云主机串口登录地址。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowSerialConsoleActions(request *model.ShowSerialConsoleActionsRequest) (*model.ShowSerialConsoleActionsResponse, error) {
+	requestDef := GenReqDefForShowSerialConsoleActions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowSerialConsoleActionsResponse), nil
+	}
+}
+
+// ShowSerialConsoleActionsInvoker 获取串口登录地址
+func (c *EcsClient) ShowSerialConsoleActionsInvoker(request *model.ShowSerialConsoleActionsRequest) *ShowSerialConsoleActionsInvoker {
+	requestDef := GenReqDefForShowSerialConsoleActions()
+	return &ShowSerialConsoleActionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // ShowServer 查询云服务器详情
@@ -1268,25 +1939,25 @@ func (c *EcsClient) ShowServerInvoker(request *model.ShowServerRequest) *ShowSer
 	return &ShowServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
-// ShowServerAutoRecovery 查询云服务器是否配置了自动恢复动作
+// ShowServerAttachableNicNum 查询虚拟机可挂载网卡
 //
-// 查询云服务器是否配置了自动恢复动作。
+// 查询虚拟机可挂载网卡
 //
 // Please refer to HUAWEI cloud API Explorer for details.
-func (c *EcsClient) ShowServerAutoRecovery(request *model.ShowServerAutoRecoveryRequest) (*model.ShowServerAutoRecoveryResponse, error) {
-	requestDef := GenReqDefForShowServerAutoRecovery()
+func (c *EcsClient) ShowServerAttachableNicNum(request *model.ShowServerAttachableNicNumRequest) (*model.ShowServerAttachableNicNumResponse, error) {
+	requestDef := GenReqDefForShowServerAttachableNicNum()
 
 	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
 		return nil, err
 	} else {
-		return resp.(*model.ShowServerAutoRecoveryResponse), nil
+		return resp.(*model.ShowServerAttachableNicNumResponse), nil
 	}
 }
 
-// ShowServerAutoRecoveryInvoker 查询云服务器是否配置了自动恢复动作
-func (c *EcsClient) ShowServerAutoRecoveryInvoker(request *model.ShowServerAutoRecoveryRequest) *ShowServerAutoRecoveryInvoker {
-	requestDef := GenReqDefForShowServerAutoRecovery()
-	return &ShowServerAutoRecoveryInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+// ShowServerAttachableNicNumInvoker 查询虚拟机可挂载网卡
+func (c *EcsClient) ShowServerAttachableNicNumInvoker(request *model.ShowServerAttachableNicNumRequest) *ShowServerAttachableNicNumInvoker {
+	requestDef := GenReqDefForShowServerAttachableNicNum()
+	return &ShowServerAttachableNicNumInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // ShowServerBlockDevice 查询弹性云服务器单个磁盘信息
@@ -1308,6 +1979,27 @@ func (c *EcsClient) ShowServerBlockDevice(request *model.ShowServerBlockDeviceRe
 func (c *EcsClient) ShowServerBlockDeviceInvoker(request *model.ShowServerBlockDeviceRequest) *ShowServerBlockDeviceInvoker {
 	requestDef := GenReqDefForShowServerBlockDevice()
 	return &ShowServerBlockDeviceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// ShowServerConsoleOutput 获取弹性云服务器的控制台日志
+//
+// 获取弹性云服务器云主机的控制台日志。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) ShowServerConsoleOutput(request *model.ShowServerConsoleOutputRequest) (*model.ShowServerConsoleOutputResponse, error) {
+	requestDef := GenReqDefForShowServerConsoleOutput()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.ShowServerConsoleOutputResponse), nil
+	}
+}
+
+// ShowServerConsoleOutputInvoker 获取弹性云服务器的控制台日志
+func (c *EcsClient) ShowServerConsoleOutputInvoker(request *model.ShowServerConsoleOutputRequest) *ShowServerConsoleOutputInvoker {
+	requestDef := GenReqDefForShowServerConsoleOutput()
+	return &ShowServerConsoleOutputInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // ShowServerGroup 查询云服务器组详情
@@ -1419,6 +2111,110 @@ func (c *EcsClient) ShowServerTagsInvoker(request *model.ShowServerTagsRequest) 
 	return &ShowServerTagsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
+// UpdateMetadataOptions 更新云服务器元数据配置
+//
+// 更新云服务器元数据配置，通过本接口，您可以选择启用或关闭IMDS服务，也可以选择IMDS服务的版本。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateMetadataOptions(request *model.UpdateMetadataOptionsRequest) (*model.UpdateMetadataOptionsResponse, error) {
+	requestDef := GenReqDefForUpdateMetadataOptions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateMetadataOptionsResponse), nil
+	}
+}
+
+// UpdateMetadataOptionsInvoker 更新云服务器元数据配置
+func (c *EcsClient) UpdateMetadataOptionsInvoker(request *model.UpdateMetadataOptionsRequest) *UpdateMetadataOptionsInvoker {
+	requestDef := GenReqDefForUpdateMetadataOptions()
+	return &UpdateMetadataOptionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// UpdateRecycleBin 更新回收站配置
+//
+// 更新回收站属性信息
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateRecycleBin(request *model.UpdateRecycleBinRequest) (*model.UpdateRecycleBinResponse, error) {
+	requestDef := GenReqDefForUpdateRecycleBin()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateRecycleBinResponse), nil
+	}
+}
+
+// UpdateRecycleBinInvoker 更新回收站配置
+func (c *EcsClient) UpdateRecycleBinInvoker(request *model.UpdateRecycleBinRequest) *UpdateRecycleBinInvoker {
+	requestDef := GenReqDefForUpdateRecycleBin()
+	return &UpdateRecycleBinInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// UpdateRecycleBinPolicy 更新回收站策略
+//
+// 更新回收站策略
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateRecycleBinPolicy(request *model.UpdateRecycleBinPolicyRequest) (*model.UpdateRecycleBinPolicyResponse, error) {
+	requestDef := GenReqDefForUpdateRecycleBinPolicy()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateRecycleBinPolicyResponse), nil
+	}
+}
+
+// UpdateRecycleBinPolicyInvoker 更新回收站策略
+func (c *EcsClient) UpdateRecycleBinPolicyInvoker(request *model.UpdateRecycleBinPolicyRequest) *UpdateRecycleBinPolicyInvoker {
+	requestDef := GenReqDefForUpdateRecycleBinPolicy()
+	return &UpdateRecycleBinPolicyInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// UpdateScheduledEvent 更新计划事件
+//
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateScheduledEvent(request *model.UpdateScheduledEventRequest) (*model.UpdateScheduledEventResponse, error) {
+	requestDef := GenReqDefForUpdateScheduledEvent()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateScheduledEventResponse), nil
+	}
+}
+
+// UpdateScheduledEventInvoker 更新计划事件
+func (c *EcsClient) UpdateScheduledEventInvoker(request *model.UpdateScheduledEventRequest) *UpdateScheduledEventInvoker {
+	requestDef := GenReqDefForUpdateScheduledEvent()
+	return &UpdateScheduledEventInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// UpdateSerialConsoleOptions 设置云服务器云主机串口登录
+//
+// 设置云服务器云主机串口登录。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateSerialConsoleOptions(request *model.UpdateSerialConsoleOptionsRequest) (*model.UpdateSerialConsoleOptionsResponse, error) {
+	requestDef := GenReqDefForUpdateSerialConsoleOptions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateSerialConsoleOptionsResponse), nil
+	}
+}
+
+// UpdateSerialConsoleOptionsInvoker 设置云服务器云主机串口登录
+func (c *EcsClient) UpdateSerialConsoleOptionsInvoker(request *model.UpdateSerialConsoleOptionsRequest) *UpdateSerialConsoleOptionsInvoker {
+	requestDef := GenReqDefForUpdateSerialConsoleOptions()
+	return &UpdateSerialConsoleOptionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
 // UpdateServer 修改云服务器
 //
 // 修改云服务器信息，目前支持修改云服务器名称及描述和hostname。
@@ -1440,9 +2236,9 @@ func (c *EcsClient) UpdateServerInvoker(request *model.UpdateServerRequest) *Upd
 	return &UpdateServerInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
-// UpdateServerAutoTerminateTime 修改云服务器销毁时间
+// UpdateServerAutoTerminateTime 修改云服务器定时删除时间
 //
-// 修改按需服务器，设置定时销毁时间。如果设置的销毁时间为空，表示取消销毁时间。
+// 修改按需服务器，设置定时删除时间。如果设置的定时删除时间为空字符串，表示取消定时删除。
 //
 // 该接口支持企业项目细粒度权限的校验，具体细粒度请参见 ecs:cloudServers:put。
 //
@@ -1457,7 +2253,7 @@ func (c *EcsClient) UpdateServerAutoTerminateTime(request *model.UpdateServerAut
 	}
 }
 
-// UpdateServerAutoTerminateTimeInvoker 修改云服务器销毁时间
+// UpdateServerAutoTerminateTimeInvoker 修改云服务器定时删除时间
 func (c *EcsClient) UpdateServerAutoTerminateTimeInvoker(request *model.UpdateServerAutoTerminateTimeRequest) *UpdateServerAutoTerminateTimeInvoker {
 	requestDef := GenReqDefForUpdateServerAutoTerminateTime()
 	return &UpdateServerAutoTerminateTimeInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
@@ -1482,6 +2278,27 @@ func (c *EcsClient) UpdateServerBlockDevice(request *model.UpdateServerBlockDevi
 func (c *EcsClient) UpdateServerBlockDeviceInvoker(request *model.UpdateServerBlockDeviceRequest) *UpdateServerBlockDeviceInvoker {
 	requestDef := GenReqDefForUpdateServerBlockDevice()
 	return &UpdateServerBlockDeviceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// UpdateServerInterface 更新云服务器网卡挂载信息
+//
+// 更新云服务器网卡挂载信息。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) UpdateServerInterface(request *model.UpdateServerInterfaceRequest) (*model.UpdateServerInterfaceResponse, error) {
+	requestDef := GenReqDefForUpdateServerInterface()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.UpdateServerInterfaceResponse), nil
+	}
+}
+
+// UpdateServerInterfaceInvoker 更新云服务器网卡挂载信息
+func (c *EcsClient) UpdateServerInterfaceInvoker(request *model.UpdateServerInterfaceRequest) *UpdateServerInterfaceInvoker {
+	requestDef := GenReqDefForUpdateServerInterface()
+	return &UpdateServerInterfaceInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // UpdateServerMetadata 更新云服务器元数据
@@ -1509,6 +2326,57 @@ func (c *EcsClient) UpdateServerMetadata(request *model.UpdateServerMetadataRequ
 func (c *EcsClient) UpdateServerMetadataInvoker(request *model.UpdateServerMetadataRequest) *UpdateServerMetadataInvoker {
 	requestDef := GenReqDefForUpdateServerMetadata()
 	return &UpdateServerMetadataInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// NovaListVersions 查询API版本信息列表
+//
+// 返回Nova当前所有可用的版本。
+//
+// 为了支持功能不断扩展，Nova API支持版本号区分。Nova中有两种形式的版本号：
+//
+// - \&quot;主版本号\&quot;: 具有独立的url。
+// - \&quot;微版本号\&quot;: 通过Http请求头X-OpenStack-Nova-API-Version来使用，从2.27版本后更改为OpenStack-API-Version。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) NovaListVersions(request *model.NovaListVersionsRequest) (*model.NovaListVersionsResponse, error) {
+	requestDef := GenReqDefForNovaListVersions()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.NovaListVersionsResponse), nil
+	}
+}
+
+// NovaListVersionsInvoker 查询API版本信息列表
+func (c *EcsClient) NovaListVersionsInvoker(request *model.NovaListVersionsRequest) *NovaListVersionsInvoker {
+	requestDef := GenReqDefForNovaListVersions()
+	return &NovaListVersionsInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
+}
+
+// NovaShowVersion 查询指定API版本信息
+//
+// 返回指定版本的信息。
+// 为了支持功能不断扩展，Nova API支持版本号区分。Nova中有两种形式的版本号：
+//
+// - \&quot;主版本号\&quot;: 具有独立的url。
+// - \&quot;微版本号\&quot;: 通过Http请求头X-OpenStack-Nova-API-Version来使用，从2.27版本后更改为OpenStack-API-Version。
+//
+// Please refer to HUAWEI cloud API Explorer for details.
+func (c *EcsClient) NovaShowVersion(request *model.NovaShowVersionRequest) (*model.NovaShowVersionResponse, error) {
+	requestDef := GenReqDefForNovaShowVersion()
+
+	if resp, err := c.HcClient.Sync(request, requestDef); err != nil {
+		return nil, err
+	} else {
+		return resp.(*model.NovaShowVersionResponse), nil
+	}
+}
+
+// NovaShowVersionInvoker 查询指定API版本信息
+func (c *EcsClient) NovaShowVersionInvoker(request *model.NovaShowVersionRequest) *NovaShowVersionInvoker {
+	requestDef := GenReqDefForNovaShowVersion()
+	return &NovaShowVersionInvoker{invoker.NewBaseInvoker(c.HcClient, request, requestDef)}
 }
 
 // ShowJob 查询任务的执行状态

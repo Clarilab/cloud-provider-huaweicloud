@@ -2,7 +2,6 @@ package v2
 
 import (
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/def"
-
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/eip/v2/model"
 	"net/http"
 )
@@ -32,6 +31,21 @@ func GenReqDefForBatchCreateSharedBandwidths() *def.HttpRequestDef {
 		WithMethod(http.MethodPost).
 		WithPath("/v2.0/{project_id}/batch-bandwidths").
 		WithResponse(new(model.BatchCreateSharedBandwidthsResponse)).
+		WithContentType("application/json;charset=UTF-8")
+
+	reqDefBuilder.WithRequestField(def.NewFieldDef().
+		WithName("Body").
+		WithLocationType(def.Body))
+
+	requestDef := reqDefBuilder.Build()
+	return requestDef
+}
+
+func GenReqDefForBatchModifyBandwidth() *def.HttpRequestDef {
+	reqDefBuilder := def.NewHttpRequestDefBuilder().
+		WithMethod(http.MethodPut).
+		WithPath("/v2/{project_id}/batch-bandwidths/modify").
+		WithResponse(new(model.BatchModifyBandwidthResponse)).
 		WithContentType("application/json;charset=UTF-8")
 
 	reqDefBuilder.WithRequestField(def.NewFieldDef().
@@ -94,6 +108,19 @@ func GenReqDefForListBandwidthPkg() *def.HttpRequestDef {
 		WithPath("/v2/{project_id}/bandwidthpkgs").
 		WithResponse(new(model.ListBandwidthPkgResponse)).
 		WithContentType("application/json")
+
+	reqDefBuilder.WithRequestField(def.NewFieldDef().
+		WithName("Limit").
+		WithJsonTag("limit").
+		WithLocationType(def.Query))
+	reqDefBuilder.WithRequestField(def.NewFieldDef().
+		WithName("Marker").
+		WithJsonTag("marker").
+		WithLocationType(def.Query))
+	reqDefBuilder.WithRequestField(def.NewFieldDef().
+		WithName("Offset").
+		WithJsonTag("offset").
+		WithLocationType(def.Query))
 
 	requestDef := reqDefBuilder.Build()
 	return requestDef

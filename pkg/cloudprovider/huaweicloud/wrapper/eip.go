@@ -99,7 +99,10 @@ func (e *EIpClient) DeleteSharedBandwidth(id string) error {
 
 func (e *EIpClient) wrapper(handler func(*eip.EipClient) (interface{}, error), args ...interface{}) error {
 	return commonWrapper(func() (interface{}, error) {
-		hc := e.AuthOpts.GetHcClient("vpc")
+		hc, err := e.AuthOpts.GetHcClient("vpc")
+		if err != nil {
+			return nil, err
+		}
 		return handler(eip.NewEipClient(hc))
 	}, OKCodes, args...)
 }

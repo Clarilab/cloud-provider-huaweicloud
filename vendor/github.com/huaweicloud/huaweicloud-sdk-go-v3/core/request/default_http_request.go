@@ -20,20 +20,40 @@
 package request
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/auth/signer/algorithm"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/converter"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/progress"
+	"go.mongodb.org/mongo-driver/bson"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/def"
+)
+
+const (
+	headerContentType   = "Content-Type"
+	headerContentLength = "Content-Length"
+
+	contentTypeXml        = "application/xml"
+	contentTypeBson       = "application/bson"
+	contentTypeUrlencoded = "application/x-www-form-urlencoded"
+
+	typeFile      = "File"
+	typeMultipart = "multipart"
+
+	keyJson      = "json"
+	tagOmitempty = "omitempty"
 )
 
 type DefaultHttpRequest struct {
@@ -48,6 +68,9 @@ type DefaultHttpRequest struct {
 	body         interface{}
 
 	autoFilledPathParams map[string]string
+	progressListener     progress.Listener
+	progressInterval     int64
+	signingAlgorithm     algorithm.SigningAlgorithm
 }
 
 func (httpRequest *DefaultHttpRequest) fillParamsInPath() *DefaultHttpRequest {
@@ -73,6 +96,10 @@ func (httpRequest *DefaultHttpRequest) GetPath() string {
 	return httpRequest.path
 }
 
+func (httpRequest *DefaultHttpRequest) GetSigningAlgorithm() algorithm.SigningAlgorithm {
+	return httpRequest.signingAlgorithm
+}
+
 func (httpRequest *DefaultHttpRequest) GetMethod() string {
 	return httpRequest.method
 }
@@ -85,11 +112,11 @@ func (httpRequest *DefaultHttpRequest) GetHeaderParams() map[string]string {
 	return httpRequest.headerParams
 }
 
-func (httpRequest *DefaultHttpRequest) GetPathPrams() map[string]string {
+func (httpRequest *DefaultHttpRequest) GetPathParams() map[string]string {
 	return httpRequest.pathParams
 }
 
-func (httpRequest *DefaultHttpRequest) GetFormPrams() map[string]def.FormData {
+func (httpRequest *DefaultHttpRequest) GetFormParams() map[string]def.FormData {
 	return httpRequest.formParams
 }
 
@@ -109,9 +136,27 @@ func (httpRequest *DefaultHttpRequest) GetBodyToBytes() (*bytes.Buffer, error) {
 		if v.Kind() == reflect.String {
 			buf.WriteString(v.Interface().(string))
 		} else {
-			encoder := json.NewEncoder(buf)
-			encoder.SetEscapeHTML(false)
-			err := encoder.Encode(httpRequest.body)
+			var err error
+			if httpRequest.headerParams[headerContentType] == contentTypeXml {
+				encoder := xml.NewEncoder(buf)
+				err = encoder.Encode(httpRequest.body)
+			} else if httpRequest.headerParams[headerContentType] == contentTypeBson {
+				// Check if body is already BSON encoded
+				if encodedBuf, ok := httpRequest.body.([]uint8); ok {
+					return bytes.NewBuffer(encodedBuf), nil
+				}
+				buffer, err := bson.Marshal(httpRequest.body)
+				if err != nil {
+					return nil, err
+				}
+				buf.Write(buffer)
+				// Set buf as the new encoded body
+				httpRequest.body = buf.Bytes()
+			} else {
+				encoder := json.NewEncoder(buf)
+				encoder.SetEscapeHTML(false)
+				err = encoder.Encode(httpRequest.body)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -119,6 +164,14 @@ func (httpRequest *DefaultHttpRequest) GetBodyToBytes() (*bytes.Buffer, error) {
 	}
 
 	return buf, nil
+}
+
+func (httpRequest *DefaultHttpRequest) GetProgressListener() progress.Listener {
+	return httpRequest.progressListener
+}
+
+func (httpRequest *DefaultHttpRequest) GetProgressInterval() int64 {
+	return httpRequest.progressInterval
 }
 
 func (httpRequest *DefaultHttpRequest) AddQueryParam(key string, value string) {
@@ -145,13 +198,17 @@ func (httpRequest *DefaultHttpRequest) ConvertRequest() (*http.Request, error) {
 
 	var req *http.Request
 	var err error
-	if httpRequest.body != nil && t != nil && t.Name() == "File" {
+	if httpRequest.body != nil && t != nil && t.Name() == typeFile {
 		req, err = httpRequest.convertStreamBody(err, req)
 		if err != nil {
 			return nil, err
 		}
-	} else if len(httpRequest.GetFormPrams()) != 0 {
-		req, err = httpRequest.covertFormBody()
+	} else if len(httpRequest.GetFormParams()) != 0 {
+		if httpRequest.headerParams[headerContentType] == contentTypeUrlencoded {
+			req, err = httpRequest.covertFormUrlencodedBody()
+		} else {
+			req, err = httpRequest.covertFormDataBody()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -176,12 +233,34 @@ func (httpRequest *DefaultHttpRequest) ConvertRequest() (*http.Request, error) {
 	return req, nil
 }
 
-func (httpRequest *DefaultHttpRequest) covertFormBody() (*http.Request, error) {
+func (httpRequest *DefaultHttpRequest) covertFormUrlencodedBody() (*http.Request, error) {
+	form := url.Values{}
+	for k, v := range httpRequest.GetFormParams() {
+		if part, ok := v.(*def.MultiPart); ok {
+			form.Add(k, converter.ConvertInterfaceToString(part.Content))
+		} else {
+			return nil, errors.New("failed to encode form field: " + k)
+		}
+	}
+
+	return http.NewRequest(httpRequest.GetMethod(), httpRequest.GetEndpoint(), bytes.NewBufferString(form.Encode()))
+}
+
+func (httpRequest *DefaultHttpRequest) covertFormDataBody() (*http.Request, error) {
 	bodyBuffer := &bytes.Buffer{}
 	bodyWriter := multipart.NewWriter(bodyBuffer)
 
-	for k, v := range httpRequest.GetFormPrams() {
-		if err := v.Write(bodyWriter, k); err != nil {
+	sortedKeys := make([]string, 0, len(httpRequest.GetFormParams()))
+	for k, v := range httpRequest.GetFormParams() {
+		if _, ok := v.(*def.FilePart); ok {
+			sortedKeys = append(sortedKeys, k)
+		} else {
+			sortedKeys = append([]string{k}, sortedKeys...)
+		}
+	}
+
+	for _, k := range sortedKeys {
+		if err := httpRequest.GetFormParams()[k].Write(bodyWriter, k); err != nil {
 			return nil, err
 		}
 	}
@@ -196,25 +275,42 @@ func (httpRequest *DefaultHttpRequest) covertFormBody() (*http.Request, error) {
 		return nil, err
 	}
 
-	req.Header.Set("Content-type", contentType)
+	req.Header.Set(headerContentType, contentType)
 	return req, nil
 }
 
-func (httpRequest *DefaultHttpRequest) convertStreamBody(err error, req *http.Request) (*http.Request, error) {
-	bodyBuffer := &bytes.Buffer{}
+func (httpRequest *DefaultHttpRequest) getContentLength() int64 {
+	contentLength := int64(-1)
+	if value, ok := httpRequest.GetHeaderParams()[headerContentLength]; ok {
+		parseInt, err := strconv.ParseInt(value, 10, 64)
+		if err == nil {
+			contentLength = parseInt
+		}
+	}
 
+	if contentLength == -1 {
+		if value, ok := httpRequest.GetBody().(os.File); ok {
+			if stat, err := value.Stat(); err == nil {
+				contentLength = stat.Size()
+			}
+		}
+	}
+
+	return contentLength
+}
+
+func (httpRequest *DefaultHttpRequest) convertStreamBody(err error, req *http.Request) (*http.Request, error) {
 	if f, ok := httpRequest.body.(os.File); !ok {
 		return nil, errors.New("failed to get stream request body")
 	} else {
-		buf := bufio.NewReader(&f)
-		writer := bufio.NewWriter(bodyBuffer)
-
-		_, err = io.Copy(writer, buf)
-		if err != nil {
-			return nil, err
+		var reader io.Reader
+		if httpRequest.progressListener != nil {
+			reader = progress.NewTeeReader(&f, nil, httpRequest.getContentLength(), httpRequest.progressListener, httpRequest.progressInterval)
+		} else {
+			reader = &f
 		}
 
-		req, err = http.NewRequest(httpRequest.GetMethod(), httpRequest.GetEndpoint(), bodyBuffer)
+		req, err = http.NewRequest(httpRequest.GetMethod(), httpRequest.GetEndpoint(), reader)
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +325,7 @@ func (httpRequest *DefaultHttpRequest) fillHeaderParams(req *http.Request) {
 	}
 
 	for key, value := range httpRequest.GetHeaderParams() {
-		if strings.EqualFold(key, "Content-type") && req.Header.Get("Content-type") != "" {
+		if strings.EqualFold(key, headerContentType) && req.Header.Get(headerContentType) != "" {
 			continue
 		}
 		req.Header.Add(key, value)

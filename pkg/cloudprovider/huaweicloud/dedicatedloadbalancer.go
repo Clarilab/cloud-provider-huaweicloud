@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	elbmodel "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/elb/v3/model"
 
@@ -218,7 +218,7 @@ func (d *DedicatedLoadBalancer) createLoadbalancer(clusterName, subnetID string,
 		Name:                 &name,
 		AvailabilityZoneList: availabilityZoneList,
 		VipSubnetCidrId:      &subnetID,
-		Provider:             pointer.String("vlb"),
+		Provider:             ptr.To("vlb"),
 		Description:          &desc,
 	}
 	enableCrossVpc := getBoolFromSvsAnnotation(service, ElbEnableCrossVpc, d.loadbalancerOpts.EnableCrossVpc)
@@ -315,7 +315,7 @@ func (d *DedicatedLoadBalancer) createListener(loadbalancerID string, service *v
 	createOpt := &elbmodel.CreateListenerOption{
 		Name:           &name,
 		LoadbalancerId: loadbalancerID,
-		ProtocolPort:   port.Port,
+		ProtocolPort:   &port.Port,
 		InsertHeaders:  &elbmodel.ListenerInsertHeaders{XForwardedHost: &xForwardFor},
 	}
 
@@ -335,15 +335,15 @@ func (d *DedicatedLoadBalancer) createListener(loadbalancerID string, service *v
 	}
 
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, d.loadbalancerOpts.IdleTimeout); timeout != 0 {
-		createOpt.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		createOpt.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 
 	if protocol == ProtocolHTTP || protocol == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, d.loadbalancerOpts.RequestTimeout); timeout != 0 {
-			createOpt.ClientTimeout = pointer.Int32(int32(timeout))
+			createOpt.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, d.loadbalancerOpts.ResponseTimeout); timeout != 0 {
-			createOpt.MemberTimeout = pointer.Int32(int32(timeout))
+			createOpt.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
@@ -373,7 +373,7 @@ func (d *DedicatedLoadBalancer) updateListener(listener *elbmodel.Listener, serv
 	}
 
 	if timeout := getIntFromSvsAnnotation(service, ElbIdleTimeout, d.loadbalancerOpts.IdleTimeout); timeout != 0 {
-		updateOpts.KeepaliveTimeout = pointer.Int32(int32(timeout))
+		updateOpts.KeepaliveTimeout = ptr.To(int32(timeout))
 	}
 
 	if protocol == ProtocolTerminatedHTTPS {
@@ -385,10 +385,10 @@ func (d *DedicatedLoadBalancer) updateListener(listener *elbmodel.Listener, serv
 
 	if protocol == ProtocolHTTP || protocol == ProtocolTerminatedHTTPS {
 		if timeout := getIntFromSvsAnnotation(service, ElbRequestTimeout, d.loadbalancerOpts.RequestTimeout); timeout != 0 {
-			updateOpts.ClientTimeout = pointer.Int32(int32(timeout))
+			updateOpts.ClientTimeout = ptr.To(int32(timeout))
 		}
 		if timeout := getIntFromSvsAnnotation(service, ElbResponseTimeout, d.loadbalancerOpts.ResponseTimeout); timeout != 0 {
-			updateOpts.MemberTimeout = pointer.Int32(int32(timeout))
+			updateOpts.MemberTimeout = ptr.To(int32(timeout))
 		}
 	}
 
@@ -539,37 +539,14 @@ func (d *DedicatedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.LoadBa
 		return err
 	}
 
-	existsMember := make(map[string]bool)
-	for _, m := range members {
-		existsMember[fmt.Sprintf("%s:%d", m.Address, m.ProtocolPort)] = true
-	}
-
-	nodeNameMapping := make(map[string]*v1.Node)
-	for _, node := range nodes {
-		nodeNameMapping[node.Name] = node
-	}
-
 	podList, err := d.listPodsBySelector(context.TODO(), service.Namespace, service.Spec.Selector)
 	if err != nil {
 		return err
 	}
 	klog.Infof("LoadBalancer Service: %s/%s, Pod list: %v", service.Namespace, service.Name, len(podList.Items))
-	for _, pod := range podList.Items {
-		if !IsPodActive(pod) {
-			klog.Errorf("Pod %s/%s is not activated skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		if pod.Status.HostIP == "" {
-			klog.Errorf("Pod %s/%s is not scheduled, skipping adding to ELB", pod.Namespace, pod.Name)
-			continue
-		}
-
-		node, ok := nodeNameMapping[pod.Spec.NodeName]
-		if !ok {
-			return fmt.Errorf("could not find the node where the Pod resides, Pod: %s/%s",
-				pod.Namespace, pod.Spec.NodeName)
-		}
+	var desired []desiredMember
+	for _, candidate := range memberPods(service, podList.Items, nodes) {
+		pod, node := candidate.pod, candidate.node
 
 		address, portNum, err := d.getMemberIP(service, node, pod, svcPort)
 		if err != nil {
@@ -580,35 +557,20 @@ func (d *DedicatedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.LoadBa
 			}
 			return fmt.Errorf("error getting address for node %s: %v", node.Name, err)
 		}
-
-		key := fmt.Sprintf("%s:%d", address, portNum)
-		if existsMember[key] {
-			klog.Infof("[addOrRemoveMembers] node already exists, skip adding, name: %s, address: %s, port: %d",
-				node.Name, address, portNum)
-			members = d.popMember(members, address, portNum)
-			continue
-		}
-
-		klog.Infof("[addOrRemoveMembers] add node to pool, name: %s, address: %s, port: %d",
-			node.Name, address, portNum)
-		// Add a member to the pool.
-		if err = d.addMember(service, loadbalancer, pool, pod, svcPort, node); err != nil {
-			return err
-		}
-		existsMember[key] = true
+		desired = append(desired, desiredMember{pod: pod, node: node, address: address, port: portNum})
 	}
 
-	// delete the remaining elements in members
-	for _, member := range members {
-		klog.Infof("[addOrRemoveMembers] remove node from pool, name: %s, address: %s, port: %d",
-			member.Name, member.Address, member.ProtocolPort)
-		err = d.deleteMember(loadbalancer.Id, pool.Id, member)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return syncPoolMembers(members, desired, poolMemberOps[elbmodel.Member]{
+		key: func(m elbmodel.Member) string { return memberKey(m.Address, m.ProtocolPort) },
+		describe: func(m elbmodel.Member) string {
+			return fmt.Sprintf("name: %s, address: %s, port: %d", m.Name, m.Address, m.ProtocolPort)
+		},
+		pop: d.popMember,
+		add: func(m desiredMember) error {
+			return d.addMember(service, loadbalancer, pool, m.pod, svcPort, m.node)
+		},
+		remove: func(m elbmodel.Member) error { return d.deleteMember(loadbalancer.Id, pool.Id, m) },
+	})
 }
 
 // nolint: revive
@@ -622,7 +584,7 @@ func (d *DedicatedLoadBalancer) addMember(service *v1.Service, loadbalancer *elb
 	name := utils.CutString(fmt.Sprintf("member_%s_%s", pool.Name, node.Name), defaultMaxNameLength)
 	opt := &elbmodel.CreateMemberOption{
 		Name:         &name,
-		ProtocolPort: port,
+		ProtocolPort: &port,
 		Address:      address,
 	}
 	backendSubnetId := getStringFromSvsAnnotation(service, ElbBackendSubnetID, "")
@@ -641,13 +603,21 @@ func (d *DedicatedLoadBalancer) addMember(service *v1.Service, loadbalancer *elb
 		return fmt.Errorf("error creating DedicatedLoadBalancer pool member for node: %s, %v", node.Name, err)
 	}
 
-	loadbalancer, err = d.dedicatedELBClient.WaitStatusActive(loadbalancer.Id)
+	active, err := d.dedicatedELBClient.WaitStatusActive(loadbalancer.Id)
 	if err != nil {
-		return fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after adding members, "+
-			"current status %s", loadbalancer.ProvisioningStatus)
+		return loadBalancerNotActiveError("adding member "+address, dedicatedProvisioningStatus(active), err)
 	}
 
 	return nil
+}
+
+// dedicatedProvisioningStatus returns the provisioning status of loadbalancer, or "" if
+// it is nil (WaitStatusActive returns nil if the load balancer could not be read).
+func dedicatedProvisioningStatus(loadbalancer *elbmodel.LoadBalancer) string {
+	if loadbalancer == nil {
+		return ""
+	}
+	return loadbalancer.ProvisioningStatus
 }
 
 func (d *DedicatedLoadBalancer) getMemberIP(service *v1.Service, node *v1.Node, pod v1.Pod, svcPort v1.ServicePort) (string, int32, error) {
@@ -687,18 +657,18 @@ func (d *DedicatedLoadBalancer) getMemberIP(service *v1.Service, node *v1.Node, 
 
 func getEndpointFromPod(service *v1.Service, pod v1.Pod, svcPort v1.ServicePort) (string, int32, error) {
 	klog.Infof("add member using the Pod's IP and port, service: %s/%s, name: %s, port: %s ",
-		service.Namespace, service.Name, svcPort.Name, svcPort.TargetPort)
+		service.Namespace, service.Name, svcPort.Name, svcPort.TargetPort.String())
 
 	ipVersion := getStringFromSvsAnnotation(service, ElbBackendIpVersion, "")
 	podIp := getPodIPByVersion(pod, ipVersion)
 
 	// get IP and port from Pod
 	if svcPort.TargetPort.Type == intstr.Int {
-		klog.V(6).Infof("targetPort is a number, service: %s/%s, port: %s ", service.Namespace, service.Name, svcPort.TargetPort)
+		klog.V(6).Infof("targetPort is a number, service: %s/%s, port: %s ", service.Namespace, service.Name, svcPort.TargetPort.String())
 		return podIp, svcPort.TargetPort.IntVal, nil
 	}
 
-	klog.V(6).Infof("targetPort is a name, service: %s/%s, port: %s ", service.Namespace, service.Name, svcPort.TargetPort)
+	klog.V(6).Infof("targetPort is a name, service: %s/%s, port: %s ", service.Namespace, service.Name, svcPort.TargetPort.String())
 	for _, c := range pod.Spec.Containers {
 		for _, p := range c.Ports {
 			if p.Name == svcPort.TargetPort.StrVal && string(p.Protocol) == string(svcPort.Protocol) {
@@ -756,17 +726,19 @@ func (d *DedicatedLoadBalancer) deleteMember(elbID string, poolID string, member
 	}
 	loadbalancer, err := d.dedicatedELBClient.WaitStatusActive(elbID)
 	if err != nil {
-		return fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after creating member, "+
-			"current provisioning status %s", loadbalancer.ProvisioningStatus)
+		return loadBalancerNotActiveError("deleting member "+member.Address, dedicatedProvisioningStatus(loadbalancer), err)
 	}
 	return nil
 }
 
+// popMember removes the first member with the address and port from members (in place,
+// the order is not kept). Other members with the same address and port stay, so that
+// they are deleted as duplicates.
 func (*DedicatedLoadBalancer) popMember(members []elbmodel.Member, addr string, port int32) []elbmodel.Member {
 	for i, m := range members {
 		if m.Address == addr && m.ProtocolPort == port {
 			members[i] = members[len(members)-1]
-			members = members[:len(members)-1]
+			return members[:len(members)-1]
 		}
 	}
 	return members
@@ -875,8 +847,8 @@ func (d *DedicatedLoadBalancer) createHealthMonitor(loadbalancerID, poolID, prot
 
 	loadbalancer, err := d.dedicatedELBClient.WaitStatusActive(loadbalancerID)
 	if err != nil {
-		return nil, fmt.Errorf("timeout when waiting for loadbalancer to be ACTIVE after creating member, "+
-			"current provisioning status %s", loadbalancer.ProvisioningStatus)
+		// loadbalancer is nil if WaitStatusActive could not read it.
+		return nil, loadBalancerNotActiveError("creating health monitor", dedicatedProvisioningStatus(loadbalancer), err)
 	}
 	return monitor, nil
 }
@@ -885,6 +857,10 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 	klog.Infof("UpdateLoadBalancer: called with service %s/%s, node: %d", service.Namespace, service.Name, len(nodes))
 	if !d.isSupportedSvc(service) {
 		return cloudprovider.ImplementedElsewhere
+	}
+	// Same check as EnsureLoadBalancer, before any member is touched.
+	if err := validateServiceSelector(service); err != nil {
+		return err
 	}
 
 	// get exits or create a new ELB instance
@@ -902,33 +878,24 @@ func (d *DedicatedLoadBalancer) UpdateLoadBalancer(ctx context.Context, clusterN
 		return err
 	}
 
-	for _, port := range service.Spec.Ports {
+	return forEachServicePort(service.Spec.Ports, func(port v1.ServicePort) error {
 		listener := d.filterListenerByPort(listeners, service, port)
 		if listener == nil {
 			return status.Errorf(codes.Unavailable, "error, can not find a listener matching %s:%v",
 				port.Protocol, port.Port)
 		}
 
-		// query pool or create pool
-		pool, err := d.getPool(loadbalancer.Id, listener.Id)
-		if err != nil && common.IsNotFound(err) {
-			pool, err = d.createPool(listener, service)
-		}
-		if err != nil {
-			return err
-		}
-
-		// add new members and remove the obsolete members.
-		if err = d.addOrRemoveMembers(loadbalancer, service, pool, port, nodes); err != nil {
-			return err
-		}
-
-		// add or remove health monitor
-		if err = d.ensureHealthCheck(loadbalancer.Id, pool, port, service, nodes[0]); err != nil {
-			return err
-		}
-	}
-	return nil
+		return updatePortBackends(ctx, service, nodes, portBackendSteps[*elbmodel.Pool]{
+			getPool:    func() (*elbmodel.Pool, error) { return d.getPool(loadbalancer.Id, listener.Id) },
+			createPool: func() (*elbmodel.Pool, error) { return d.createPool(listener, service) },
+			syncMembers: func(pool *elbmodel.Pool) error {
+				return d.addOrRemoveMembers(loadbalancer, service, pool, port, nodes)
+			},
+			ensureHealthCheck: func(pool *elbmodel.Pool, node *v1.Node) error {
+				return d.ensureHealthCheck(loadbalancer.Id, pool, port, service, node)
+			},
+		})
+	})
 }
 
 func (d *DedicatedLoadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error {

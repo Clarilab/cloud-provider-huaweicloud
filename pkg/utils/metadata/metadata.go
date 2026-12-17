@@ -33,7 +33,7 @@ import (
 
 const (
 	defaultMetadataVersion = "latest"
-	metadataURLTemplate    = "http://169.254.169.254/openstack/%s/meta_data.json"
+	metadataURLTemplate    = "http://169.254.169.254/openstack/%s/meta_data.json" //nolint:revive // link-local metadata service is HTTP only
 
 	// MetadataID is used as an identifier on the metadata search order configuration.
 	MetadataID = "metadataService"

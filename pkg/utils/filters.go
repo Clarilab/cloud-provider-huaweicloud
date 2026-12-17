@@ -62,7 +62,7 @@ func FilterBasicSlice(target any, filter any, result any, args ...any) error {
 	filterVal := getReflectVal(filter)
 	for i := 0; i < filterVal.Len(); i++ {
 		itemRefVal := filterVal.Index(i)
-		if itemRefVal.Kind() == reflect.Ptr {
+		if itemRefVal.Kind() == reflect.Pointer {
 			itemRefVal = itemRefVal.Elem()
 		}
 		if itemRefVal.Kind() == reflect.Struct {
@@ -80,7 +80,7 @@ func FilterBasicSlice(target any, filter any, result any, args ...any) error {
 
 	for i := 0; i < targetVal.Len(); i++ {
 		itemRefVal := targetVal.Index(i)
-		if itemRefVal.Kind() == reflect.Ptr {
+		if itemRefVal.Kind() == reflect.Pointer {
 			itemRefVal = itemRefVal.Elem()
 		}
 		if itemRefVal.Kind() == reflect.Struct {
@@ -144,7 +144,7 @@ func FilterSlice(target any, filter any, result any, args ...any) error {
 
 	for i := 0; i < targetVal.Len(); i++ {
 		itemRefVal := targetVal.Index(i)
-		if itemRefVal.Kind() == reflect.Ptr {
+		if itemRefVal.Kind() == reflect.Pointer {
 			itemRefVal = itemRefVal.Elem()
 		}
 		if itemRefVal.Kind() != reflect.Struct {
@@ -173,7 +173,7 @@ func FilterSlice(target any, filter any, result any, args ...any) error {
 
 func getReflectVal(a any) reflect.Value {
 	rv := reflect.ValueOf(a)
-	if rv.Kind() == reflect.Ptr {
+	if rv.Kind() == reflect.Pointer {
 		rv = rv.Elem()
 	}
 	return rv
@@ -195,7 +195,7 @@ func getItemFieldVal(itemRefVal reflect.Value, key string) (*reflect.Value, erro
 	if err != nil {
 		return nil, err
 	}
-	if itemVal.Kind() == reflect.Ptr {
+	if itemVal.Kind() == reflect.Pointer {
 		itemVal = itemVal.Elem()
 	}
 	return &itemVal, nil

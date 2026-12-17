@@ -14,7 +14,7 @@ limitations under the License.
 
 
 
-Copyright of core/signer/escape.go
+Copyright of core/auth/signer/escape.go
 
 Copyright (c) 2009 The Go Authors. All rights reserved.
 
@@ -46,7 +46,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 
-Copyright of core/signer/signer.go
+Copyright of core/auth/signer/signer.go
 
 Copyright (c) 2014, Xianjie
 All rights reserved.

@@ -273,6 +273,16 @@ func listAllDnatRuleByFloatIP(natProvider *NATClient, floatIP string) (*DNATRule
 //	(2) check whether the node whose port set in the rule is health
 //	(3) if not health delete the previous and create a new one
 func (nat *NATCloud) UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error {
+	// The NAT provider has no members: its update deletes and creates DNAT rules, the
+	// resources EnsureLoadBalancer creates. In backends-only mode (the listener, for
+	// Services managed by the service controller) there is nothing it may do; the service
+	// controller keeps the DNAT rules up to date.
+	if backendsOnly(ctx) {
+		klog.V(4).Infof("UpdateLoadBalancer: DNAT rules of service %s/%s are left to the service controller",
+			service.Namespace, service.Name)
+		return nil
+	}
+
 	natProvider, err := nat.getNATClient()
 	if err != nil {
 		return err
@@ -497,7 +507,7 @@ func (nat *NATCloud) ensureDeleteDNATRule(natProvider *NATClient, dnatRule *DNAT
 		return err
 	}
 
-	return wait.Poll(100*time.Millisecond, 5*time.Second, func() (bool, error) {
+	return wait.PollUntilContextTimeout(context.TODO(), 100*time.Millisecond, 5*time.Second, false, func(ctx context.Context) (bool, error) {
 		return !nat.checkDNATRuleById(natProvider, dnatRule.Id), nil
 	})
 }
