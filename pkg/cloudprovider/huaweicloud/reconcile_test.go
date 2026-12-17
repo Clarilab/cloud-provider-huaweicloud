@@ -32,9 +32,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/cloudprovider/huaweicloud/wrapper"
+	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/utils/mutexkv"
 )
@@ -73,11 +75,13 @@ type fakeLoadBalancerReconciler struct {
 	recreateFresh *v1.Service
 	recreateErr   error
 
-	calls     []string
-	nodes     []*v1.Node  // passed to UpdateLoadBalancer
-	recreated *v1.Service // passed to recreateLoadBalancer
-	deleted   *v1.Service // passed to EnsureLoadBalancerDeleted
-	patched   *v1.Service // passed to updateService
+	calls []string
+	// updateBackendsOnly is backendsOnly of the context passed to UpdateLoadBalancer.
+	updateBackendsOnly bool
+	nodes              []*v1.Node  // passed to UpdateLoadBalancer
+	recreated          *v1.Service // passed to recreateLoadBalancer
+	deleted            *v1.Service // passed to EnsureLoadBalancerDeleted
+	patched            *v1.Service // passed to updateService
 }
 
 func (f *fakeLoadBalancerReconciler) isSupportedSvc(*v1.Service) bool { return true }
@@ -97,9 +101,10 @@ func (f *fakeLoadBalancerReconciler) recreateLoadBalancer(_ context.Context, _ s
 	return f.recreateFresh, testLBStatus, nil
 }
 
-func (f *fakeLoadBalancerReconciler) UpdateLoadBalancer(_ context.Context, _ string, _ *v1.Service, nodes []*v1.Node) error {
+func (f *fakeLoadBalancerReconciler) UpdateLoadBalancer(ctx context.Context, _ string, _ *v1.Service, nodes []*v1.Node) error {
 	f.calls = append(f.calls, "UpdateLoadBalancer")
 	f.nodes = nodes
+	f.updateBackendsOnly = backendsOnly(ctx)
 	return f.updateErr
 }
 
@@ -113,6 +118,10 @@ func (f *fakeLoadBalancerReconciler) sendEvent(reason, _ string, _ *v1.Service) 
 	f.calls = append(f.calls, "sendEvent "+reason)
 }
 
+func (f *fakeLoadBalancerReconciler) sendWarningEvent(reason, _ string, _ *v1.Service) {
+	f.calls = append(f.calls, "sendWarningEvent "+reason)
+}
+
 func (f *fakeLoadBalancerReconciler) updateService(service *v1.Service, lbStatus *v1.LoadBalancerStatus) {
 	f.calls = append(f.calls, "updateService")
 	f.patched = service
@@ -121,10 +130,22 @@ func (f *fakeLoadBalancerReconciler) updateService(service *v1.Service, lbStatus
 	}
 }
 
+// withTestLBClass sets spec.loadBalancerClass to the class of this provider: the service
+// controller ignores such Services, so only the listener creates and deletes their load
+// balancer.
+func withTestLBClass(svc *v1.Service) *v1.Service {
+	class := LoadBalancerClass
+	svc.Spec.LoadBalancerClass = &class
+	return svc
+}
+
 func TestReconcileServiceLoadBalancer(t *testing.T) {
 	// The reconciled object is a snapshot at resourceVersion 1, the API server has 2.
+	// stale has no loadBalancerClass (the service controller creates and deletes its load
+	// balancer), staleClassed has ours (the listener does).
 	stale := newTestReconcileService(testUID, "1", false)
-	fresh := newTestReconcileService(testUID, "2", false)
+	staleClassed := withTestLBClass(newTestReconcileService(testUID, "1", false))
+	fresh := withTestLBClass(newTestReconcileService(testUID, "2", false))
 
 	lbNotFound := status.Error(codes.NotFound, "example: load balancer not found")
 	noListener := errors.New("error, can not find a listener matching example-port")
@@ -155,16 +176,24 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 		},
 		{
 			name:      "delete",
-			service:   stale,
+			service:   staleClassed,
 			isDelete:  true,
 			wantCalls: []string{"EnsureLoadBalancerDeleted"},
 		},
 		{
-			name:      "failed delete sends an event",
+			// The service controller deletes it (finalizer); deleting it from the listener as
+			// well would race with it from another pod.
+			name:      "delete without class is left to the service controller",
 			service:   stale,
 			isDelete:  true,
+			wantCalls: []string{},
+		},
+		{
+			name:      "failed delete sends an event",
+			service:   staleClassed,
+			isDelete:  true,
 			deleteErr: errors.New("example delete failure"),
-			wantCalls: []string{"EnsureLoadBalancerDeleted", "sendEvent DeleteLoadBalancer"},
+			wantCalls: []string{"EnsureLoadBalancerDeleted", "sendWarningEvent DeleteLoadBalancer"},
 		},
 		{
 			name:      "other update error does not recreate",
@@ -174,27 +203,41 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 		},
 		{
 			name:          "missing load balancer is recreated and the fresh service patched",
-			service:       stale,
+			service:       staleClassed,
 			updateErr:     lbNotFound,
 			recreateFresh: fresh,
 			wantCalls:     recreated,
 		},
 		{
 			name:          "missing listener is recreated and the fresh service patched",
-			service:       stale,
+			service:       staleClassed,
 			updateErr:     noListener,
 			recreateFresh: fresh,
 			wantCalls:     recreated,
 		},
 		{
-			name:      "skipped recreate does not patch",
+			// The service controller creates it; creating it here as well created two ELBs
+			// with the same name when both ran at the same time in different pods.
+			name:      "missing load balancer without class is left to the service controller",
 			service:   stale,
+			updateErr: lbNotFound,
+			wantCalls: updateOnly,
+		},
+		{
+			name:      "missing listener without class is left to the service controller",
+			service:   stale,
+			updateErr: noListener,
+			wantCalls: updateOnly,
+		},
+		{
+			name:      "skipped recreate does not patch",
+			service:   staleClassed,
 			updateErr: lbNotFound,
 			wantCalls: recreateCalled,
 		},
 		{
 			name:        "failed recreate does not patch",
-			service:     stale,
+			service:     staleClassed,
 			updateErr:   noListener,
 			recreateErr: errors.New("example ensure failure"),
 			wantCalls:   recreateCalled,
@@ -204,7 +247,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 			name:      "node list error does not update",
 			service:   stale,
 			nodesErr:  apierrors.NewInternalError(errors.New("example internal error")),
-			wantCalls: []string{"sendEvent UpdateLoadBalancerFailed"},
+			wantCalls: []string{"sendWarningEvent UpdateLoadBalancerFailed"},
 		},
 	}
 
@@ -255,7 +298,7 @@ func TestReconcileServiceLoadBalancer(t *testing.T) {
 				(len(lb.nodes) != 1 || lb.nodes[0].Name != "example-node-1") {
 				t.Errorf("UpdateLoadBalancer() nodes = %v, want [example-node-1]", lb.nodes)
 			}
-			if tt.isDelete && lb.deleted != tt.service {
+			if slices.Contains(tt.wantCalls, "EnsureLoadBalancerDeleted") && lb.deleted != tt.service {
 				t.Errorf("EnsureLoadBalancerDeleted() got %p, want the reconciled service %p", lb.deleted, tt.service)
 			}
 			if slices.Contains(tt.wantCalls, "recreateLoadBalancer") && lb.recreated != tt.service {
@@ -568,6 +611,7 @@ func TestUpdateLoadBalancerWithoutNodes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			svc := newTestLBService("example-ns", "example-svc")
 			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
+			svc.Spec.Selector = map[string]string{"app": "example"}
 			for _, nodes := range [][]*v1.Node{nil, {}} {
 				err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, nodes)
 				if err == nil || !strings.Contains(err.Error(), "failed to build credentials") {
@@ -601,5 +645,349 @@ func TestHealthCheckNode(t *testing.T) {
 				t.Errorf("healthCheckNode() = %v, %v; want %v, %v", got, ok, tt.want, tt.wantOK)
 			}
 		})
+	}
+}
+
+// newTestNode returns a synthetic node.
+func newTestNode(name string, modify func(*v1.Node)) v1.Node {
+	node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if modify != nil {
+		modify(&node)
+	}
+	return node
+}
+
+// newTestPod returns a synthetic ready pod on node with an address from 192.0.2.0/24.
+func newTestPod(name, node string, modify func(*v1.Pod)) v1.Pod {
+	pod := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec:       v1.PodSpec{NodeName: node},
+		Status: v1.PodStatus{
+			Phase:      v1.PodRunning,
+			HostIP:     "192.0.2.1",
+			PodIP:      "192.0.2.100",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	if modify != nil {
+		modify(&pod)
+	}
+	return pod
+}
+
+func TestMemberPods(t *testing.T) {
+	svc := newTestLBService(testNamespace, testName)
+	node1 := newTestNode("example-node-1", nil)
+	node2 := newTestNode("example-node-2", nil)
+	nodes := []*v1.Node{&node1, &node2}
+
+	pods := []v1.Pod{
+		newTestPod("example-pod-on-node-1", "example-node-1", nil),
+		newTestPod("example-pod-on-node-2", "example-node-2", nil),
+		// Runs on a node the service controller does not pass, e.g. excluded from load
+		// balancers or being deleted: skipped instead of failing the sync.
+		newTestPod("example-pod-on-excluded-node", "example-node-excluded", nil),
+		newTestPod("example-pod-not-ready", "example-node-1", func(p *v1.Pod) {
+			p.Status.Conditions[0].Status = v1.ConditionFalse
+		}),
+		newTestPod("example-pod-unscheduled", "", func(p *v1.Pod) { p.Status.HostIP = "" }),
+	}
+
+	tests := []struct {
+		name  string
+		nodes []*v1.Node
+		want  []string
+	}{
+		{name: "all nodes", nodes: nodes, want: []string{"example-pod-on-node-1@example-node-1", "example-pod-on-node-2@example-node-2"}},
+		{name: "partial node list", nodes: nodes[1:], want: []string{"example-pod-on-node-2@example-node-2"}},
+		{name: "no nodes", nodes: nil, want: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := []string{}
+			for _, m := range memberPods(svc, pods, tt.nodes) {
+				if m.node.Name != m.pod.Spec.NodeName {
+					t.Errorf("pod %s paired with node %s, want %s", m.pod.Name, m.node.Name, m.pod.Spec.NodeName)
+				}
+				got = append(got, m.pod.Name+"@"+m.node.Name)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("memberPods() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadBalancerNodes(t *testing.T) {
+	now := metav1.Now()
+	nodes := []v1.Node{
+		newTestNode("example-node-ready", nil),
+		newTestNode("example-node-not-ready", func(n *v1.Node) {
+			n.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionFalse}}
+		}),
+		newTestNode("example-node-label-false", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "false"}
+		}),
+		newTestNode("example-node-excluded", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "true"}
+		}),
+		newTestNode("example-node-excluded-empty-value", func(n *v1.Node) {
+			n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: ""}
+		}),
+		newTestNode("example-node-to-be-deleted", func(n *v1.Node) {
+			n.Spec.Taints = []v1.Taint{{Key: "ToBeDeletedByClusterAutoscaler", Effect: v1.TaintEffectNoSchedule}}
+		}),
+		newTestNode("example-node-deleting", func(n *v1.Node) { n.DeletionTimestamp = &now }),
+	}
+
+	got := []string{}
+	for _, n := range loadBalancerNodes(nodes) {
+		got = append(got, n.Name)
+	}
+	// Same result as the core service controller's stableNodeSetPredicates: NotReady
+	// nodes stay, a label value that parses as false does not exclude.
+	want := []string{"example-node-ready", "example-node-not-ready", "example-node-label-false"}
+	if !slices.Equal(got, want) {
+		t.Errorf("loadBalancerNodes() = %q, want %q", got, want)
+	}
+}
+
+func TestReconcileUsesLoadBalancerNodes(t *testing.T) {
+	kubeClient := newTestKubeClient(t, func(r *http.Request) (int, interface{}) {
+		if req := r.Method + " " + r.URL.Path; req != testNodesReq {
+			t.Errorf("unexpected request %s", req)
+		}
+		return http.StatusOK, &v1.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items: []v1.Node{
+				newTestNode("example-node-1", nil),
+				newTestNode("example-node-excluded", func(n *v1.Node) {
+					n.Labels = map[string]string{v1.LabelNodeExcludeBalancers: "true"}
+				}),
+			},
+		}
+	})
+	lb := &fakeLoadBalancerReconciler{}
+
+	reconcileServiceLoadBalancer(context.Background(), lb, kubeClient, "example-cluster",
+		newTestReconcileService(testUID, "1", false), false)
+
+	got := []string{}
+	for _, n := range lb.nodes {
+		got = append(got, n.Name)
+	}
+	if !slices.Equal(got, []string{"example-node-1"}) {
+		t.Errorf("UpdateLoadBalancer() nodes = %q, want [example-node-1]", got)
+	}
+}
+
+func TestBasicEventTypes(t *testing.T) {
+	recorder := record.NewFakeRecorder(10)
+	b := Basic{eventRecorder: recorder}
+	svc := newTestLBService(testNamespace, testName)
+
+	b.sendEvent("UpdateLoadBalancer", "example progress", svc)
+	b.sendWarningEvent("UpdateLoadBalancerFailed", "example failure", svc)
+
+	want := []string{
+		v1.EventTypeNormal + " UpdateLoadBalancer example progress",
+		v1.EventTypeWarning + " UpdateLoadBalancerFailed example failure",
+	}
+	for _, w := range want {
+		select {
+		case got := <-recorder.Events:
+			if got != w {
+				t.Errorf("event = %q, want %q", got, w)
+			}
+		default:
+			t.Fatalf("missing event %q", w)
+		}
+	}
+}
+
+func TestUpdateLoadBalancerWithoutSelector(t *testing.T) {
+	// The providers have no cloud clients: the check must reject the Service before any
+	// cloud call (which would panic on the nil clients) and before the member sync.
+	basic := Basic{loadbalancerOpts: &config.LoadBalancerOptions{}}
+	providers := map[string]interface {
+		UpdateLoadBalancer(context.Context, string, *v1.Service, []*v1.Node) error
+	}{
+		"shared":    &SharedLoadBalancer{Basic: basic},
+		"dedicated": &DedicatedLoadBalancer{Basic: basic},
+	}
+	node := newTestNode("example-node-1", nil)
+	for name, provider := range providers {
+		t.Run(name, func(t *testing.T) {
+			svc := newTestLBService(testNamespace, testName)
+			svc.Spec.Ports = []v1.ServicePort{{Name: "example-port", Protocol: v1.ProtocolTCP, Port: 80}}
+			wantErr := validateServiceSelector(svc)
+			if wantErr == nil {
+				t.Fatal("validateServiceSelector() accepted a Service without selector")
+			}
+
+			err := provider.UpdateLoadBalancer(context.Background(), "example-cluster", svc, []*v1.Node{&node})
+			if err == nil || err.Error() != wantErr.Error() {
+				t.Errorf("UpdateLoadBalancer() error = %v, want %v (as EnsureLoadBalancer)", err, wantErr)
+			}
+			if ensureErr := ensureLoadBalancerValidation(svc, []*v1.Node{&node}); ensureErr == nil || ensureErr.Error() != wantErr.Error() {
+				t.Errorf("ensureLoadBalancerValidation() error = %v, want %v", ensureErr, wantErr)
+			}
+		})
+	}
+}
+
+func TestListPodsBySelectorRejectsEmptySelector(t *testing.T) {
+	b := Basic{kubeClient: newTestKubeClient(t, func(r *http.Request) (int, interface{}) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		return http.StatusOK, &v1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}}
+	})}
+	for _, selector := range []map[string]string{nil, {}} {
+		if _, err := b.listPodsBySelector(context.Background(), testNamespace, selector); err == nil {
+			t.Errorf("listPodsBySelector(%#v) listed pods, want an error", selector)
+		}
+	}
+}
+
+func TestReconcileUpdatesBackendsOnlyForServiceControllerServices(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *v1.Service
+		want    bool
+	}{
+		// The service controller creates the pools and health monitors of Services
+		// without a class; the listener only syncs their members.
+		{name: "without class", service: newTestReconcileService(testUID, "1", false), want: true},
+		{name: "with our class", service: withTestLBClass(newTestReconcileService(testUID, "1", false)), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := newTestKubeClient(t, func(*http.Request) (int, interface{}) {
+				return http.StatusOK, &v1.NodeList{
+					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+					Items:    []v1.Node{newTestNode("example-node-1", nil)},
+				}
+			})
+			lb := &fakeLoadBalancerReconciler{}
+			reconcileServiceLoadBalancer(context.Background(), lb, kubeClient, "example-cluster", tt.service, false)
+			if !slices.Contains(lb.calls, "UpdateLoadBalancer") {
+				t.Fatalf("calls = %q, want UpdateLoadBalancer", lb.calls)
+			}
+			if lb.updateBackendsOnly != tt.want {
+				t.Errorf("UpdateLoadBalancer() backendsOnly(ctx) = %v, want %v", lb.updateBackendsOnly, tt.want)
+			}
+		})
+	}
+}
+
+func TestBackendsOnlyContext(t *testing.T) {
+	ctx := context.Background()
+	if backendsOnly(ctx) {
+		t.Error("backendsOnly(context.Background()) = true, want false")
+	}
+	if !backendsOnly(withBackendsOnly(ctx)) {
+		t.Error("backendsOnly(withBackendsOnly(ctx)) = false, want true")
+	}
+}
+
+// fakeTestPool is the pool type of the updatePortBackends tests.
+type fakeTestPool struct{ id string }
+
+func TestUpdatePortBackends(t *testing.T) {
+	svc := newTestLBService(testNamespace, testName)
+	node := newTestNode("example-node-1", nil)
+	nodes := []*v1.Node{&node}
+	poolNotFound := status.Error(codes.NotFound, "example: not found pool matched ListenerId")
+	otherErr := errors.New("example: internal error")
+
+	tests := []struct {
+		name         string
+		backendsOnly bool
+		getPoolErr   error
+		nodes        []*v1.Node
+		want         []string
+		wantErr      error
+	}{
+		{
+			name:  "existing pool",
+			nodes: nodes,
+			want:  []string{"getPool", "syncMembers existing", "ensureHealthCheck existing example-node-1"},
+		},
+		{
+			name: "missing pool is created", getPoolErr: poolNotFound, nodes: nodes,
+			want: []string{"getPool", "createPool", "syncMembers created", "ensureHealthCheck created example-node-1"},
+		},
+		{
+			name: "no nodes skip the health check", nodes: nil,
+			want: []string{"getPool", "syncMembers existing"},
+		},
+		{
+			name: "pool lookup error", getPoolErr: otherErr, nodes: nodes,
+			want: []string{"getPool"}, wantErr: otherErr,
+		},
+		{
+			name: "backends only: existing pool syncs members, no health check", backendsOnly: true, nodes: nodes,
+			want: []string{"getPool", "syncMembers existing"},
+		},
+		{
+			// The service controller creates the pool; the NotFound error makes the
+			// listener leave it to the service controller.
+			name: "backends only: missing pool is not created", backendsOnly: true, getPoolErr: poolNotFound, nodes: nodes,
+			want: []string{"getPool"}, wantErr: poolNotFound,
+		},
+		{
+			name: "backends only: pool lookup error", backendsOnly: true, getPoolErr: otherErr, nodes: nodes,
+			want: []string{"getPool"}, wantErr: otherErr,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := []string{}
+			steps := portBackendSteps[*fakeTestPool]{
+				getPool: func() (*fakeTestPool, error) {
+					calls = append(calls, "getPool")
+					if tt.getPoolErr != nil {
+						return nil, tt.getPoolErr
+					}
+					return &fakeTestPool{id: "existing"}, nil
+				},
+				createPool: func() (*fakeTestPool, error) {
+					calls = append(calls, "createPool")
+					return &fakeTestPool{id: "created"}, nil
+				},
+				syncMembers: func(pool *fakeTestPool) error {
+					calls = append(calls, "syncMembers "+pool.id)
+					return nil
+				},
+				ensureHealthCheck: func(pool *fakeTestPool, node *v1.Node) error {
+					calls = append(calls, "ensureHealthCheck "+pool.id+" "+node.Name)
+					return nil
+				},
+			}
+			ctx := context.Background()
+			if tt.backendsOnly {
+				ctx = withBackendsOnly(ctx)
+			}
+
+			err := updatePortBackends(ctx, svc, tt.nodes, steps)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("updatePortBackends() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == poolNotFound && !common.IsNotFound(err) {
+				t.Errorf("updatePortBackends() error %v is not NotFound, the listener would not leave it to the service controller", err)
+			}
+			if !slices.Equal(calls, tt.want) {
+				t.Errorf("calls = %q, want %q", calls, tt.want)
+			}
+		})
+	}
+}
+
+func TestNATUpdateLoadBalancerBackendsOnly(t *testing.T) {
+	// The NAT provider has no cloud config here: in backends-only mode it must return
+	// before building its NAT client or touching any DNAT rule.
+	nat := &NATCloud{}
+	svc := newTestLBService(testNamespace, testName)
+	if err := nat.UpdateLoadBalancer(withBackendsOnly(context.Background()), "example-cluster", svc, nil); err != nil {
+		t.Errorf("UpdateLoadBalancer() in backends-only mode error = %v, want nil", err)
 	}
 }

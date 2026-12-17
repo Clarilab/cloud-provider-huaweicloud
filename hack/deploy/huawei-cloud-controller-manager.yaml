@@ -16,7 +16,6 @@ rules:
       - authentication.k8s.io
   - resources:
       - configmaps
-      - endpoints
       - pods
       - services
       - secrets
@@ -59,7 +58,6 @@ rules:
       - ''
   - resources:
       - events
-      - endpoints
     verbs:
       - create
       - patch

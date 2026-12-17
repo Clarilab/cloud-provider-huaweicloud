@@ -97,7 +97,7 @@ func (elb *ELBCloud) asyncWaitJobs(
 			if err != nil {
 				errs = append(errs, err)
 				msg := fmt.Sprintf("Job(%s) is abnormal: %v", job.detail, err)
-				elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+				elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 				continue
 			}
 			klog.Infof("Job(%s) is success.", job.detail)
@@ -340,7 +340,7 @@ func (elb *ELBCloud) updateListenerMembers(
 		addJob, err := elbProvider.AsyncCreateMembers(listenerID, addMembers)
 		if err != nil {
 			msg := fmt.Sprintf("Add members of listener(%s) error: %v", listenerID, err)
-			elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 			return fmt.Errorf("%s", msg)
 		}
 		jobs = append(jobs, tempJobInfo{
@@ -356,7 +356,7 @@ func (elb *ELBCloud) updateListenerMembers(
 			delJob, err := elbProvider.AsyncDeleteMembers(listenerID, membersDel)
 			if err != nil {
 				msg := fmt.Sprintf("Delete members of listener(%s) error: %v", listenerID, err)
-				elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+				elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 				return fmt.Errorf("%s", msg)
 			}
 			jobs = append(jobs, tempJobInfo{
@@ -413,7 +413,7 @@ func (elb *ELBCloud) EnsureLoadBalancerDeleted(ctx context.Context, clusterName 
 		if err = deleteListener(elbProvider, listener.ID, listener.HealthcheckID); err != nil {
 			errs = append(errs, err)
 			msg := fmt.Sprintf("Delete listener(%s) error: %v", listener.ID, err)
-			elb.sendEvent("DeleteLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("DeleteLoadBalancerFailed", msg, service)
 		}
 	}
 
@@ -547,13 +547,13 @@ func (elb *ELBCloud) createLoadBalancer(
 	sessionAffinity, err := elb.getSessionAffinityType(service)
 	if err != nil {
 		msg := fmt.Sprintf("Create loadbalancer(%s) error: %v", service.Spec.LoadBalancerIP, err)
-		elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+		elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 		return err
 	}
 	sessionAffinityOptions, err := elb.getSessionAffinityOptions(service)
 	if err != nil {
 		msg := fmt.Sprintf("Create loadbalancer(%s) error: %v", service.Spec.LoadBalancerIP, err)
-		elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+		elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 		return err
 	}
 
@@ -571,13 +571,13 @@ func (elb *ELBCloud) createLoadBalancer(
 		if err != nil {
 			errs = append(errs, err)
 			msg := fmt.Sprintf("Create listener(%d) error: %v", port.Port, err)
-			elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 			continue
 		}
 
 		if listenerID == "" {
 			msg := fmt.Sprintf("The listener(%d) has already exist", port.Port)
-			elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 			continue
 		}
 
@@ -602,7 +602,7 @@ func (elb *ELBCloud) createLoadBalancer(
 		if err != nil {
 			errs = append(errs, err)
 			msg := fmt.Sprintf("Create healthcheck of listener(%s) error: %v", listenerID, err)
-			elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 			continue
 		}
 
@@ -613,7 +613,7 @@ func (elb *ELBCloud) createLoadBalancer(
 		if err != nil {
 			errs = append(errs, err)
 			msg := fmt.Sprintf("Create members of listener(%s) error: %v", listenerID, err)
-			elb.sendEvent("CreateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("CreateLoadBalancerFailed", msg, service)
 			continue
 		}
 		klog.Infof("Create members of listener(%s) success.", listenerID)
@@ -643,20 +643,20 @@ func (elb *ELBCloud) updateLoadBalancer(
 	sessionAffinity, err := elb.getSessionAffinityType(service)
 	if err != nil {
 		msg := fmt.Sprintf("Update loadbalancer(%s) error: %v", service.Spec.LoadBalancerIP, err)
-		elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+		elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 		return err
 	}
 	sessionAffinityOptions, err := elb.getSessionAffinityOptions(service)
 	if err != nil {
 		msg := fmt.Sprintf("Update loadbalancer(%s) error: %v", service.Spec.LoadBalancerIP, err)
-		elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+		elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 		return err
 	}
 
 	for _, tempPort := range needsUpdate {
 		if ELBProtocol(tempPort.servicePort.Protocol) != tempPort.listener.Protocol {
 			msg := fmt.Sprintf("The protocol of listener(%s) can not be modified", tempPort.listener.ID)
-			elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 			continue
 		}
 
@@ -684,7 +684,7 @@ func (elb *ELBCloud) updateLoadBalancer(
 			if err != nil {
 				errs = append(errs, err)
 				msg := fmt.Sprintf("Update listener(%s) error: %v", tempPort.listener.ID, err)
-				elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+				elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 				continue
 			}
 		}
@@ -727,7 +727,7 @@ func (elb *ELBCloud) deleteLoadBalancer(
 	for _, listener := range needsDelete {
 		if err := deleteListener(elbProvider, listener.ID, listener.HealthcheckID); err != nil {
 			errs = append(errs, err)
-			elb.sendEvent("DeleteLoadBalancerFailed", err.Error(), service)
+			elb.sendWarningEvent("DeleteLoadBalancerFailed", err.Error(), service)
 			continue
 		}
 	}
@@ -819,7 +819,7 @@ func (elb *ELBCloud) updateHealthcheckIfNeeded(
 		_, err = elbProvider.CreateHealthCheck(h)
 		if err != nil {
 			msg := fmt.Sprintf("Create healthcheck of listener(%s) error: %v", tempPort.listener.ID, err)
-			elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 			return err
 		}
 		return nil
@@ -842,7 +842,7 @@ func (elb *ELBCloud) updateHealthcheckIfNeeded(
 		_, err = elbProvider.UpdateHealthCheck(h, tempPort.listener.HealthcheckID)
 		if err != nil {
 			msg := fmt.Sprintf("Update healthcheck of listener(%s) error: %v", tempPort.listener.ID, err)
-			elb.sendEvent("UpdateLoadBalancerFailed", msg, service)
+			elb.sendWarningEvent("UpdateLoadBalancerFailed", msg, service)
 			return err
 		}
 	}
@@ -912,7 +912,7 @@ func (elb *ELBCloud) updateServiceStatus(kubeClient corev1.CoreV1Interface, serv
 			} else {
 				// always retry will send too many requests to apigateway, this maybe case ddos
 				if retry >= MaxRetry {
-					elb.sendEvent("CreateLoadBalancerFailed", "Retry LoadBalancer configuration too many times", service)
+					elb.sendWarningEvent("CreateLoadBalancerFailed", "Retry LoadBalancer configuration too many times", service)
 					return
 				}
 				retry++

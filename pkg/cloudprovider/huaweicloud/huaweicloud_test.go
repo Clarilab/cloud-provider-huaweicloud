@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/common"
 	"sigs.k8s.io/cloud-provider-huaweicloud/pkg/config"
@@ -1210,4 +1211,30 @@ func TestLeaderCallbacks(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestListenerElectionConfig(t *testing.T) {
+	// A renewing leader gives up about RetryPeriod + RenewDeadline after its last
+	// successful renew; a standby may acquire LeaseDuration after observing it.
+	if listenerRenewDeadline+listenerRetryPeriod > listenerLeaseDuration {
+		t.Errorf("renewDeadline (%s) + retryPeriod (%s) > leaseDuration (%s): leases can overlap",
+			listenerRenewDeadline, listenerRetryPeriod, listenerLeaseDuration)
+	}
+
+	lock := &resourcelock.LeaseLock{
+		LockConfig: resourcelock.ResourceLockConfig{Identity: "example-host_00000000-0000-0000-0000-000000000000"},
+	}
+	callbacks := leaderelection.LeaderCallbacks{
+		OnStartedLeading: func(context.Context) {},
+		OnStoppedLeading: func() {},
+	}
+	cfg := listenerElectionConfig(lock, callbacks)
+	if cfg.Name != "endpoint-slice-listener" {
+		// Renaming the lease lets old and new replicas lead at the same time during
+		// rolling upgrades.
+		t.Errorf("lease name = %q, want endpoint-slice-listener", cfg.Name)
+	}
+	if _, err := leaderelection.NewLeaderElector(cfg); err != nil {
+		t.Errorf("NewLeaderElector() rejected the listener election config: %v", err)
+	}
 }

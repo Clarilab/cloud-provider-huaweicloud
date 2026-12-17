@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/cloud-provider"
+	servicecontroller "k8s.io/cloud-provider/controllers/service"
 	"k8s.io/cloud-provider/options"
 	servicehelper "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/klog/v2"
@@ -158,7 +160,13 @@ func serviceLockKey(service *v1.Service) string {
 	return fmt.Sprintf("%s/%s", service.Namespace, service.Name)
 }
 
+// listPodsBySelector lists the pods of namespace matching selectors. An empty selector is
+// rejected: it would match all pods of the namespace, which must never become load
+// balancer members.
 func (b Basic) listPodsBySelector(ctx context.Context, namespace string, selectors map[string]string) (*v1.PodList, error) {
+	if len(selectors) == 0 {
+		return nil, fmt.Errorf("refusing to list the pods of namespace %s with an empty selector", namespace)
+	}
 	labelSelector := labels.SelectorFromSet(selectors)
 	opts := metav1.ListOptions{LabelSelector: labelSelector.String()}
 	return b.kubeClient.Pods(namespace).List(ctx, opts)
@@ -166,6 +174,11 @@ func (b Basic) listPodsBySelector(ctx context.Context, namespace string, selecto
 
 func (b Basic) sendEvent(reason, msg string, service *v1.Service) {
 	b.eventRecorder.Event(service, v1.EventTypeNormal, reason, msg)
+}
+
+// sendWarningEvent records a Warning event, for failures, on service.
+func (b Basic) sendWarningEvent(reason, msg string, service *v1.Service) {
+	b.eventRecorder.Event(service, v1.EventTypeWarning, reason, msg)
 }
 
 func (b Basic) getSubnetID(service *v1.Service, node *v1.Node) (string, error) {
@@ -1198,14 +1211,56 @@ type loadBalancerReconciler interface {
 	UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error
 	EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *v1.Service) error
 	sendEvent(reason, msg string, service *v1.Service)
+	sendWarningEvent(reason, msg string, service *v1.Service)
 	updateService(service *v1.Service, lbStatus *v1.LoadBalancerStatus)
 }
 
 // reconcileServiceLoadBalancer reconciles the load balancer of service for the
-// EndpointSlice and Services listeners: it deletes it if isDelete is set, and updates
-// it (or recreates it if it is missing) otherwise.
+// EndpointSlice and Services listeners: it updates its backends, and for Services with a
+// loadBalancerClass (which the service controller ignores) also deletes it if isDelete is
+// set or recreates it if it is missing, see managedByServiceController.
 func (h *CloudProvider) reconcileServiceLoadBalancer(clusterName string, service *v1.Service, isDelete bool) {
 	reconcileServiceLoadBalancer(context.TODO(), h, h.kubeClient, clusterName, service, isDelete)
+}
+
+// managedByServiceController reports whether the service controller of the
+// cloud-controller-manager creates and deletes the load balancer of service. It does for
+// every LoadBalancer Service without spec.loadBalancerClass (wantsLoadBalancer in
+// k8s.io/cloud-provider/controllers/service) and ignores the others.
+//
+// For those Services the EndpointSlice listener only updates the backends (the members of
+// existing pools, see withBackendsOnly). It must not create or delete the load balancer as
+// well: the service controller and the listener have separate leader elections, so they
+// may run in different pods, where the per-service lock does not serialize them. Both
+// found no ELB for a new Service and each created one, leaving two ELBs with the same name
+// that no later reconcile could resolve.
+//
+// Behaviour change: if the ELB, a listener or a pool of such a Service is deleted outside
+// Kubernetes, the listener no longer recreates it. The service controller does on its
+// next sync of the Service (a change of the Service, a CCM restart or a change of the
+// service controller's leader); until then the listener only logs that it is left to the
+// service controller.
+func managedByServiceController(service *v1.Service) bool {
+	return service.Spec.LoadBalancerClass == nil
+}
+
+// backendsOnlyKey is the context key of withBackendsOnly.
+type backendsOnlyKey struct{}
+
+// withBackendsOnly returns a context that makes UpdateLoadBalancer only sync the backends
+// (members) of existing pools: it does not create missing pools, does not create, update
+// or delete health monitors, and the NAT provider does not touch DNAT rules. The listener
+// uses it for Services whose load balancer the service controller manages (see
+// managedByServiceController), because the service controller's EnsureLoadBalancer may
+// create these sub-resources at the same time from another pod.
+func withBackendsOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backendsOnlyKey{}, true)
+}
+
+// backendsOnly reports whether ctx was returned by withBackendsOnly.
+func backendsOnly(ctx context.Context) bool {
+	only, ok := ctx.Value(backendsOnlyKey{}).(bool)
+	return ok && only
 }
 
 // nolint: revive // isDelete is the flag of the listeners' handle(service, isDelete) callback.
@@ -1219,11 +1274,18 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 	}
 
 	if isDelete {
+		// Second layer: the Services informer's delete handler already ignores Services
+		// without a loadBalancerClass, so this only guards other callers.
+		if managedByServiceController(service) {
+			klog.V(4).Infof("load balancer of service %s/%s is deleted by the service controller",
+				service.Namespace, service.Name)
+			return
+		}
 		err := lb.EnsureLoadBalancerDeleted(ctx, clusterName, service)
 		if err != nil {
 			klog.Errorf("failed to delete loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
 			eventMsg := fmt.Sprintf("failed to clean listener for service: %s/%s, error: %s", service.Namespace, service.Name, err)
-			lb.sendEvent("DeleteLoadBalancer", eventMsg, service)
+			lb.sendWarningEvent("DeleteLoadBalancer", eventMsg, service)
 		}
 		return
 	}
@@ -1246,19 +1308,19 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 		// skip this reconcile; the next Service or EndpointSlice event retries.
 		klog.Errorf("failed to query node list, not updating the load balancer of service %s/%s: %s",
 			service.Namespace, service.Name, err)
-		lb.sendEvent("UpdateLoadBalancerFailed",
+		lb.sendWarningEvent("UpdateLoadBalancerFailed",
 			fmt.Sprintf("failed to list nodes, load balancer not updated: %s", err), service)
 		return
 	}
-	nodes := make([]*v1.Node, 0, len(nodeList.Items))
-	for _, n := range nodeList.Items {
-		node := n
-		nodes = append(nodes, &node)
-	}
+	nodes := loadBalancerNodes(nodeList.Items)
 
 	lb.sendEvent("UpdateLoadBalancer", "Service or EndpointSlices changed, start updating", service)
 
-	err = lb.UpdateLoadBalancer(ctx, clusterName, service, nodes)
+	updateCtx := ctx
+	if managedByServiceController(service) {
+		updateCtx = withBackendsOnly(ctx)
+	}
+	err = lb.UpdateLoadBalancer(updateCtx, clusterName, service, nodes)
 	if err == nil {
 		lbStatus, exists, err := lb.GetLoadBalancer(ctx, clusterName, service)
 		if err != nil || !exists {
@@ -1271,6 +1333,15 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	// An error occurred while updating.
 	if common.IsNotFound(err) || strings.Contains(err.Error(), "error, can not find a listener matching") {
+		if managedByServiceController(service) {
+			// The service controller creates the load balancer and its listeners (e.g. for a
+			// new Service or a new port); the next EndpointSlice event updates the backends
+			// once they exist. Service events do not reach the listener for these Services:
+			// the Services informer handlers ignore Services without a loadBalancerClass.
+			klog.Infof("load balancer of service %s/%s not found or incomplete, left to the service controller: %s",
+				service.Namespace, service.Name, err)
+			return
+		}
 		fresh, lbStatus, err := lb.recreateLoadBalancer(ctx, clusterName, service, nodes)
 		if err != nil {
 			klog.Errorf("failed to ensure loadBalancer, service: %s/%s, error: %s", service.Namespace, service.Name, err)
@@ -1285,6 +1356,50 @@ func reconcileServiceLoadBalancer(ctx context.Context, lb loadBalancerReconciler
 
 	klog.Errorf("failed to update the load balancer backends, service: %s/%s, error: %s",
 		service.Namespace, service.Name, err)
+}
+
+// loadBalancerNodes returns the nodes that may receive load balancer traffic, using the
+// same filter as the core service controller passes to Ensure/UpdateLoadBalancer
+// (stableNodeSetPredicates in
+// vendor/k8s.io/cloud-provider/controllers/service/controller.go): nodes that are not
+// being deleted, not labelled node.kubernetes.io/exclude-from-external-load-balancers
+// (unless the label value parses as false) and not tainted
+// ToBeDeletedByClusterAutoscaler. NotReady nodes are kept, as there. Without the same
+// filter, the listener would re-add members that the service controller's node sync
+// removed.
+func loadBalancerNodes(nodes []v1.Node) []*v1.Node {
+	result := make([]*v1.Node, 0, len(nodes))
+	for i := range nodes {
+		node := &nodes[i]
+		if !node.DeletionTimestamp.IsZero() || isNodeExcludedFromLoadBalancers(node) || hasToBeDeletedTaint(node) {
+			klog.V(4).Infof("node %s may not receive load balancer traffic, not using it as a backend", node.Name)
+			continue
+		}
+		result = append(result, node)
+	}
+	return result
+}
+
+// isNodeExcludedFromLoadBalancers mirrors nodeIncludedPredicate of the core service
+// controller: a node with the exclusion label is excluded unless the label value parses
+// as false.
+func isNodeExcludedFromLoadBalancers(node *v1.Node) bool {
+	value, ok := node.Labels[v1.LabelNodeExcludeBalancers]
+	if !ok {
+		return false
+	}
+	exclude, err := strconv.ParseBool(value)
+	return err != nil || exclude
+}
+
+// hasToBeDeletedTaint mirrors nodeUnTaintedPredicate of the core service controller.
+func hasToBeDeletedTaint(node *v1.Node) bool {
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == servicecontroller.ToBeDeletedTaint {
+			return true
+		}
+	}
+	return false
 }
 
 // serviceForRecreate re-reads service before its missing load balancer is recreated,
@@ -1316,34 +1431,51 @@ func serviceForRecreate(ctx context.Context, kubeClient corev1.ServicesGetter, s
 	return fresh, true
 }
 
+// Timings of the endpoint-slice-listener election. After the last successful renew at
+// T, client-go's renew loop (leaderelection.go, LeaderElector.renew) waits RetryPeriod,
+// then retries every RetryPeriod until RenewDeadline has passed, so the leader gives up
+// (and calls OnStoppedLeading) at about T + RetryPeriod + RenewDeadline. A standby may
+// acquire the lease LeaseDuration after it observed that renew, i.e. not before
+// T + LeaseDuration. listenerRenewDeadline + listenerRetryPeriod <= listenerLeaseDuration
+// therefore keeps two replicas from leading at the same time (here with a 10s margin).
+// NewLeaderElector additionally requires LeaseDuration > RenewDeadline >
+// JitterFactor (1.2) * RetryPeriod.
+const (
+	listenerLeaseName     = "endpoint-slice-listener"
+	listenerLeaseDuration = 60 * time.Second
+	listenerRenewDeadline = 40 * time.Second
+	listenerRetryPeriod   = 10 * time.Second
+)
+
+// listenerElectionConfig returns the leader election config of the
+// endpoint-slice-listener election.
+func listenerElectionConfig(lock resourcelock.Interface, callbacks leaderelection.LeaderCallbacks) leaderelection.LeaderElectionConfig {
+	return leaderelection.LeaderElectionConfig{
+		Lock:          lock,
+		LeaseDuration: listenerLeaseDuration,
+		RenewDeadline: listenerRenewDeadline,
+		RetryPeriod:   listenerRetryPeriod,
+		Callbacks:     callbacks,
+		Name:          listenerLeaseName,
+	}
+}
+
 // leaderElection runs the endpoint-slice-listener election with the lock identity
 // identity.
 func leaderElection(identity string, restConfig *rest.Config, recorder record.EventRecorder,
 	callbacks leaderelection.LeaderCallbacks) {
-	leaseName := "endpoint-slice-listener"
-	leaseDuration := 60 * time.Second
-	renewDeadline := 50 * time.Second
-	retryPeriod := 30 * time.Second
-
 	configmapLock, err := resourcelock.NewFromKubeconfig(resourcelock.LeasesResourceLock,
 		kubeSystemNamespace,
-		leaseName,
+		listenerLeaseName,
 		resourcelock.ResourceLockConfig{
 			Identity:      identity,
 			EventRecorder: recorder,
 		},
 		restConfig,
-		renewDeadline)
+		listenerRenewDeadline)
 	if err != nil {
 		klog.Fatalf("error creating lock: %v", err)
 	}
 
-	leaderelection.RunOrDie(context.TODO(), leaderelection.LeaderElectionConfig{
-		Lock:          configmapLock,
-		LeaseDuration: leaseDuration,
-		RenewDeadline: renewDeadline,
-		RetryPeriod:   retryPeriod,
-		Callbacks:     callbacks,
-		Name:          leaseName,
-	})
+	leaderelection.RunOrDie(context.TODO(), listenerElectionConfig(configmapLock, callbacks))
 }
