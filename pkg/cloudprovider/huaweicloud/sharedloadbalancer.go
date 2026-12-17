@@ -435,15 +435,11 @@ func (l *SharedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.Loadbalan
 		return err
 	}
 
-	existsMember := make(map[string]bool)
-	for _, m := range members {
-		existsMember[fmt.Sprintf("%s:%d", m.Address, m.ProtocolPort)] = true
-	}
-
 	podList, err := l.listPodsBySelector(context.TODO(), service.Namespace, service.Spec.Selector)
 	if err != nil {
 		return err
 	}
+	var desired []desiredMember
 	for _, candidate := range memberPods(service, podList.Items, nodes) {
 		pod, node := candidate.pod, candidate.node
 
@@ -458,34 +454,88 @@ func (l *SharedLoadBalancer) addOrRemoveMembers(loadbalancer *elbmodel.Loadbalan
 				return fmt.Errorf("error getting address for node %s: %v", node.Name, err)
 			}
 		}
+		desired = append(desired, desiredMember{pod: pod, node: node, address: address, port: portNum})
+	}
 
-		key := fmt.Sprintf("%s:%d", address, portNum)
-		if existsMember[key] {
+	return syncPoolMembers(members, desired, poolMemberOps[elbmodel.MemberResp]{
+		key: func(m elbmodel.MemberResp) string { return memberKey(m.Address, m.ProtocolPort) },
+		describe: func(m elbmodel.MemberResp) string {
+			return fmt.Sprintf("name: %s, address: %s, port: %d", m.Name, m.Address, m.ProtocolPort)
+		},
+		pop: popMember,
+		add: func(m desiredMember) error {
+			return l.addMember(service, loadbalancer.Id, pool.Id, svcPort, m.pod, m.node)
+		},
+		remove: func(m elbmodel.MemberResp) error { return l.deleteMember(loadbalancer.Id, pool.Id, m) },
+	})
+}
+
+// desiredMember is a pool member that a pod of the Service needs.
+type desiredMember struct {
+	pod     v1.Pod
+	node    *v1.Node
+	address string
+	port    int32
+}
+
+// memberKey identifies a pool member by its address and port.
+func memberKey(address string, port int32) string {
+	return fmt.Sprintf("%s:%d", address, port)
+}
+
+// poolMemberOps are the operations of syncPoolMembers on the members of type M of a
+// shared or dedicated ELB pool.
+type poolMemberOps[M any] struct {
+	// key returns memberKey of an existing member, describe a description for logs.
+	key      func(M) string
+	describe func(M) string
+	// pop removes one existing member with the address and port from members.
+	pop    func(members []M, address string, port int32) []M
+	add    func(desiredMember) error
+	remove func(M) error
+}
+
+// syncPoolMembers adds the desired members that do not exist yet and deletes the existing
+// members that are not desired. Several pods can need the same member (e.g. pods on one
+// node with node-IP members); it is handled once. Of several existing copies of a desired
+// member (only possible if the ELB API accepted a second AddMember for the same address
+// and port), the first is kept and the others are deleted as obsolete.
+func syncPoolMembers[M any](existing []M, desired []desiredMember, ops poolMemberOps[M]) error {
+	exists := make(map[string]bool, len(existing))
+	for _, m := range existing {
+		exists[ops.key(m)] = true
+	}
+
+	obsolete := existing
+	handled := make(map[string]bool, len(desired))
+	for _, m := range desired {
+		key := memberKey(m.address, m.port)
+		if handled[key] {
+			continue
+		}
+		handled[key] = true
+
+		if exists[key] {
 			klog.Infof("[addOrRemoveMembers] node already exists, skip adding, name: %s, address: %s, port: %d",
-				node.Name, address, portNum)
-			members = popMember(members, address, portNum)
+				m.node.Name, m.address, m.port)
+			obsolete = ops.pop(obsolete, m.address, m.port)
 			continue
 		}
 
 		klog.Infof("[addOrRemoveMembers] add node to pool, name: %s, address: %s, port: %d",
-			node.Name, address, portNum)
-		// Add a member to the pool.
-		if err = l.addMember(service, loadbalancer.Id, pool.Id, svcPort, pod, node); err != nil {
+			m.node.Name, m.address, m.port)
+		if err := ops.add(m); err != nil {
 			return err
 		}
-		existsMember[key] = true
 	}
 
 	// delete the remaining elements in members
-	for _, member := range members {
-		klog.Infof("[addOrRemoveMembers] remove node from pool, name: %s, address: %s, port: %d",
-			member.Name, member.Address, member.ProtocolPort)
-		err = l.deleteMember(loadbalancer.Id, pool.Id, member)
-		if err != nil {
+	for _, member := range obsolete {
+		klog.Infof("[addOrRemoveMembers] remove node from pool, %s", ops.describe(member))
+		if err := ops.remove(member); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
@@ -683,11 +733,14 @@ func (l *SharedLoadBalancer) ensurePoolAlgorithm(pool *elbmodel.PoolResp, servic
 	return err
 }
 
+// popMember removes the first member with the address and port from members (in place,
+// the order is not kept). Other members with the same address and port stay, so that
+// they are deleted as duplicates.
 func popMember(members []elbmodel.MemberResp, addr string, port int32) []elbmodel.MemberResp {
 	for i, m := range members {
 		if m.Address == addr && m.ProtocolPort == port {
 			members[i] = members[len(members)-1]
-			members = members[:len(members)-1]
+			return members[:len(members)-1]
 		}
 	}
 	return members
