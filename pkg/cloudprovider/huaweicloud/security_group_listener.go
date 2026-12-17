@@ -45,8 +45,17 @@ func (s *SecurityGroupListener) startSecurityGroupListener() {
 		return
 	}
 
+	// A shutdown (or lease loss) can stop the listener before or while it starts.
+	if isClosed(s.stopChannel) {
+		klog.Info("SecurityGroupListener already stopped, not starting it")
+		return
+	}
 	klog.Info("starting SecurityGroupListener")
 	for {
+		if isClosed(s.stopChannel) {
+			klog.Info("SecurityGroupListener stopped while starting")
+			return
+		}
 		securityGroupInformer, err := s.CreateSecurityGroupInformer()
 		if err != nil {
 			klog.Errorf("failed to watch kubernetes cluster node list, starting SecurityGroupListener failed: %s", err)

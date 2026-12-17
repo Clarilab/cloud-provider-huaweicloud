@@ -17,10 +17,14 @@ limitations under the License.
 package common
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"runtime"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -334,8 +338,7 @@ func TestExecutePoolWorkerDropsJobsReceivedAfterStop(t *testing.T) {
 }
 
 func TestExecutePoolStartStopDoesNotLeakGoroutines(t *testing.T) {
-	// Let goroutines of earlier tests exit and register the signal handler once, which
-	// starts a permanent runtime goroutine.
+	// Let goroutines of earlier tests exit.
 	warmup := NewExecutePool(1)
 	warmup.Start()
 	warmup.Stop()
@@ -356,4 +359,109 @@ func TestExecutePoolStartStopDoesNotLeakGoroutines(t *testing.T) {
 	if n := runtime.NumGoroutine(); n > baseline+tolerance {
 		t.Errorf("goroutines after 50 Start/Stop cycles = %d, baseline %d (tolerance %d)", n, baseline, tolerance)
 	}
+}
+
+func TestExecutePoolDoesNotHandleSignals(t *testing.T) {
+	// The test receives SIGTERM itself, so that the signal does not terminate the test
+	// binary. A pool that also subscribed to SIGTERM (as it used to) would stop.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	pool := NewExecutePool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("failed to send SIGTERM: %v", err)
+	}
+	select {
+	case <-signals:
+	case <-time.After(30 * time.Second):
+		t.Fatal("SIGTERM not received")
+	}
+	// Give a subscribed pool time to react to the same signal.
+	time.Sleep(100 * time.Millisecond)
+
+	if pool.isStopped() {
+		t.Fatal("the pool stopped on SIGTERM: a library type must not handle process signals")
+	}
+	ran := make(chan struct{})
+	if !pool.Submit(func() { close(ran) }) {
+		t.Fatal("Submit() after SIGTERM = false, want true")
+	}
+	waitForJob(t, ran, "a job after SIGTERM")
+}
+
+func TestExecutePoolWait(t *testing.T) {
+	t.Run("running job finishes, queued jobs are dropped", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Start()
+		started, release := make(chan struct{}), make(chan struct{})
+		var finished atomic.Bool
+		pool.Submit(func() {
+			close(started)
+			<-release
+			finished.Store(true)
+		})
+		waitForJob(t, started, "the running job")
+
+		var queuedRan, dropped atomic.Int32
+		if !pool.SubmitWithOnDrop(func() { queuedRan.Add(1) }, func() { dropped.Add(1) }) {
+			t.Fatal("SubmitWithOnDrop() = false, want true")
+		}
+		pool.Stop()
+		if dropped.Load() != 1 {
+			t.Errorf("onDrop calls after Stop() = %d, want 1", dropped.Load())
+		}
+
+		waited := make(chan bool)
+		go func() { waited <- pool.Wait(context.Background()) }()
+		select {
+		case <-waited:
+			t.Fatal("Wait() returned while a job was still running")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case ok := <-waited:
+			if !ok || !finished.Load() {
+				t.Errorf("Wait() = %v, running job finished = %v; want true, true", ok, finished.Load())
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("Wait() did not return after the running job finished")
+		}
+		if queuedRan.Load() != 0 {
+			t.Error("a queued job ran after Stop()")
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Start()
+		started, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		pool.Submit(func() {
+			close(started)
+			<-release
+		})
+		waitForJob(t, started, "the running job")
+		pool.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if pool.Wait(ctx) {
+			t.Error("Wait() = true while a job is still running, want false after the timeout")
+		}
+	})
+
+	t.Run("never started", func(t *testing.T) {
+		pool := NewExecutePool(1)
+		pool.Stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if !pool.Wait(ctx) {
+			t.Error("Wait() on a pool that was never started = false, want true")
+		}
+	})
 }
