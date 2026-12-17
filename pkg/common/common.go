@@ -17,6 +17,7 @@ limitations under the License.
 package common
 
 import (
+	"errors"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -44,11 +45,15 @@ func IsNotFound(err error) bool {
 	if status.Code(err) == codes.NotFound {
 		return true
 	}
-	if e, ok := err.(sdkerr.ServiceResponseError); ok {
+	// errors.As also finds SDK errors that were wrapped (%w) or joined (errors.Join), e.g.
+	// by the per-port member sync, like status.Code does for gRPC statuses.
+	var e sdkerr.ServiceResponseError
+	if errors.As(err, &e) {
 		return e.StatusCode == NotFound
 	}
-	if e, ok := err.(*sdkerr.ServiceResponseError); ok {
-		return e.StatusCode == NotFound
+	var ep *sdkerr.ServiceResponseError
+	if errors.As(err, &ep) && ep != nil {
+		return ep.StatusCode == NotFound
 	}
 	return false
 }

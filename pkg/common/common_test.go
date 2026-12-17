@@ -17,6 +17,7 @@ limitations under the License.
 package common
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync/atomic"
@@ -63,6 +64,36 @@ func TestIsNotFound(t *testing.T) {
 		{
 			name:     "test6",
 			err:      fmt.Errorf("404 not found"),
+			expected: false,
+		},
+		{
+			name:     "SDK 404 as pointer",
+			err:      &sdkerr.ServiceResponseError{StatusCode: 404},
+			expected: true,
+		},
+		{
+			name:     "SDK 404 wrapped with %w",
+			err:      fmt.Errorf("example list members: %w", sdkerr.ServiceResponseError{StatusCode: 404}),
+			expected: true,
+		},
+		{
+			name:     "SDK 404 joined with another error",
+			err:      errors.Join(errors.New("example other port failed"), &sdkerr.ServiceResponseError{StatusCode: 404}),
+			expected: true,
+		},
+		{
+			name:     "SDK 409 wrapped with %w",
+			err:      fmt.Errorf("example add member: %w", sdkerr.ServiceResponseError{StatusCode: 409}),
+			expected: false,
+		},
+		{
+			name:     "SDK 404 wrapped with %v loses the type",
+			err:      fmt.Errorf("example: %v", sdkerr.ServiceResponseError{StatusCode: 404}),
+			expected: false,
+		},
+		{
+			name:     "nil",
+			err:      nil,
 			expected: false,
 		},
 	}
